@@ -420,6 +420,7 @@ jest.mock('whisper.rn', () => require('whisper.rn/jest-mock'))
 ## Apps using `whisper.rn`
 
 - [BRICKS](https://bricks.tools): Our product for building interactive signage in simple way. We provide LLM functions as Generator LLM/Assistant.
+- [Off Grid AI Mobile](https://github.com/off-grid-ai/OGAM): Offline AI app for iOS and Android. Voice input is transcribed on-device with `whisper.rn`, next to local LLM chat and image generation. No account needed.
 - ... (Any Contribution is welcome)
 
 ## Node.js binding
