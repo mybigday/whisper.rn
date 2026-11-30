@@ -189,6 +189,30 @@ describe('StreamVad', () => {
     expect(stream.release).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps counting positions for audio after a flush, until reset', async () => {
+    const { context } = createFakeContext()
+    const vad = new StreamVad(context, options)
+    const events = record(vad)
+    // Ends in silence and a partial hop: the next stream follows all of it, not just the speech
+    const audio = makeAudio([[300, false], [600, true], [250, false]])
+    const run = async () => {
+      events.length = 0
+      feed(vad, audio, 100)
+      await vad.flush()
+      return [events.find((e) => e.type === 'start')!.sample, events[events.length - 1]!.sample]
+    }
+
+    const [start, end] = await run()
+    expect(end).toBeLessThan(audio.length)
+    // A stream after a flush restarts the model and the segmenter, not the positions
+    expect(await run()).toEqual([audio.length + start!, audio.length + end!])
+    expect(collectSegments(events)).toEqual([audio.slice(start, end)])
+    expect(await run()).toEqual([2 * audio.length + start!, 2 * audio.length + end!])
+
+    await vad.reset()
+    expect(await run()).toEqual([start, end])
+  })
+
   it('keeps the audio of speech resuming within the padding', async () => {
     const { context } = createFakeContext()
     const vad = new StreamVad(context, {

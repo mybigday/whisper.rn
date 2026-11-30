@@ -982,6 +982,9 @@ export class RealtimeTranscriber {
     this.log('Audio stream ended')
     await this.segmentation.flush()
     this.finishSlice('end_of_stream')
+    // Audio after the end is not the same speech going on, even where the
+    // positions meet: nothing of this stream overlaps into it
+    this.overlapCarry = null
   }
 
   /**

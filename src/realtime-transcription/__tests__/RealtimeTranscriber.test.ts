@@ -273,6 +273,42 @@ describe('RealtimeTranscriber', () => {
       expect(finals.map((e) => e.endReason)).toContain('max_duration')
       await t.release()
     })
+
+    it('transcribes audio that arrives after the stream reported its end', async () => {
+      // A source that restarts or seeks back: end of stream, then audio again, with no stop()
+      const stream = createStream()
+      let endStream: () => void = () => {}
+      ;(stream as any).onEnd = (callback: () => void) => {
+        endStream = callback
+      }
+      const { context, calls } = createWhisper()
+      const onTranscribe = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, vadContext: createFakeVad(), audioStream: stream },
+        { vadOptions, realtimeProcessingPauseMs: 1000 },
+        { onTranscribe },
+      )
+      await t.start()
+      await feed(stream, makeAudio([[5000, true]]))
+      endStream()
+      await settle()
+      const second = makeAudio([[3000, true]])
+      await feed(stream, second)
+      endStream()
+      await settle()
+
+      const finals = finalsOf(onTranscribe)
+      expect(finals.map((e) => e.endReason)).toEqual(['end_of_stream', 'end_of_stream'])
+      // One position space for the session: the second part follows the first
+      expect(finals.map((e) => [e.startSample, e.endSample])).toEqual([
+        [0, 5 * SR],
+        [5 * SR, 8 * SR],
+      ])
+      expect(Array.from(calls[calls.length - 1]!.samples)).toEqual(Array.from(second))
+      const drafts = transcribeEvents(onTranscribe).filter((e) => !e.isFinal)
+      expect(drafts.filter((e) => e.startSample === 5 * SR).length).toBeGreaterThan(1)
+      await t.release()
+    })
   })
 
   describe('with a segmenter VAD', () => {
@@ -314,6 +350,43 @@ describe('RealtimeTranscriber', () => {
       ])
       await t.release()
       expect(segmenter.release).toHaveBeenCalled()
+    })
+
+    it('carries no overlap audio across the end of the stream', async () => {
+      const { segmenter, handlers } = createManualSegmenter()
+      const stream = createStream()
+      let endStream: () => void = () => {}
+      ;(stream as any).onEnd = (callback: () => void) => {
+        endStream = callback
+      }
+      const { context, calls } = createWhisper()
+      const onTranscribe = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, vadContext: segmenter, audioStream: stream },
+        { splitOverlapMs: 400, realtimeProcessingPauseMs: 1e9, initRealtimeAfterMs: 1e9 },
+        { onTranscribe },
+      )
+      await t.start()
+      // The stream ends right at a split inside speech, which the segmenter
+      // reports when it is flushed
+      handlers.start(0.9, bytesOf(makeAudio([[1000, true]])), { startSample: 0 })
+      segmenter.flush.mockImplementationOnce(async () => {
+        handlers.end(0.9, { endSample: SR, reason: 'max_duration', inSpeech: true })
+      })
+      endStream()
+      await settle()
+      // What follows starts at that position, but is not the same speech going on
+      const second = makeAudio([[500, true]])
+      handlers.start(0.9, bytesOf(second), { startSample: SR })
+      handlers.end(0.9, { endSample: 1.5 * SR, reason: 'pause' })
+      await settle()
+
+      expect(finalsOf(onTranscribe).map((e) => [e.startSample, e.endSample])).toEqual([
+        [0, SR],
+        [SR, 1.5 * SR],
+      ])
+      expect(Array.from(calls[calls.length - 1]!.samples)).toEqual(Array.from(second))
+      await t.release()
     })
 
     it('follows a segmenter without positions, bounding slices by maxSpeechDurationS', async () => {

@@ -163,16 +163,21 @@ export interface RealtimeVadEvent {
 
 /** Position of the audio passed to a speech start / continue callback */
 export interface VadSpeechChunkInfo {
-  /** Stream sample (counted from the start of the pushed audio) of the first sample of `data` */
+  /**
+   * Stream sample of the first sample of `data`, counted from the start of the
+   * pushed audio. Audio pushed after a `flush()` continues the count; only
+   * `reset()` restarts it.
+   */
   startSample: number
 }
 
 /** End of a speech segment */
 export interface VadSpeechEndInfo {
   /**
-   * Stream sample where the segment ends (exclusive). It can lie before audio
-   * already passed for the segment (a max-duration split going back to an
-   * earlier pause); that audio is not part of this segment.
+   * Stream sample where the segment ends (exclusive), in the position space of
+   * `VadSpeechChunkInfo.startSample`. It can lie before audio already passed
+   * for the segment (a max-duration split going back to an earlier pause);
+   * that audio is not part of this segment.
    */
   endSample: number
   reason: VadSegmentEndReason

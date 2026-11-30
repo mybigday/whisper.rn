@@ -127,7 +127,8 @@ class PcmQueue {
  *
  * Each callback also gets the position of its audio (`VadSpeechChunkInfo`,
  * `VadSpeechEndInfo`), counted in samples of the pushed audio, not wall-clock
- * time. A segment longer than `maxSpeechDurationS` is split like offline, at
+ * time; audio after a `flush()` continues the count, `reset()` restarts it.
+ * A segment longer than `maxSpeechDurationS` is split like offline, at
  * its longest earlier pause (or else at the least speech-like frame of the
  * last seconds), so the split usually lies in audio already handed out: the
  * end then reports `endSample` before the audio sent so far (the consumer
@@ -150,6 +151,13 @@ export class StreamVad implements RealtimeSegmenterLike {
 
   /** The stream received a flush and must be reset before more audio */
   private streamEnded = false
+
+  /**
+   * Samples of the streams flushed before the current one. The model, the
+   * segmenter and the audio queue count each stream from 0; reported
+   * positions add this, so a session has one position space.
+   */
+  private streamOffset = 0
 
   private queue: Promise<void> = Promise.resolve()
 
@@ -243,6 +251,7 @@ export class StreamVad implements RealtimeSegmenterLike {
       if (this.stream) await this.stream.reset()
       this.streamEnded = false
       this.clearState()
+      this.streamOffset = 0
     })
     await this.queue
   }
@@ -253,6 +262,7 @@ export class StreamVad implements RealtimeSegmenterLike {
       const { stream } = this
       this.stream = null
       this.clearState()
+      this.streamOffset = 0
       if (stream) await stream.release()
     })
     await this.queue
@@ -278,9 +288,11 @@ export class StreamVad implements RealtimeSegmenterLike {
     if (!this.stream) {
       this.stream = await this.vadContext.createStream()
     } else if (this.streamEnded) {
-      // Audio after a flush is a new stream
+      // Audio after a flush is a new stream, positioned after the ended one
       await this.stream.reset()
+      const endedSamples = this.audio.end
       this.clearState()
+      this.streamOffset += endedSamples
     }
     this.streamEnded = false
     return this.stream
@@ -326,15 +338,15 @@ export class StreamVad implements RealtimeSegmenterLike {
         // Normally at or after the audio handed out; after a split back into
         // the previous segment, that audio is sent again for this one
         this.emittedUpTo = event.sample
-        this.log(`speech start at ${event.sample}`)
+        this.log(`speech start at ${this.streamOffset + event.sample}`)
       } else if (this.speechOpen) {
         this.emitUntil(event.sample)
         this.speechOpen = false
         this.startPending = false
         const endSample = Math.min(event.sample, this.audio.end)
-        this.log(`speech end at ${endSample} (${event.reason})`)
+        this.log(`speech end at ${this.streamOffset + endSample} (${event.reason})`)
         this.speechEndCallback?.(1 - event.prob, {
-          endSample,
+          endSample: this.streamOffset + endSample,
           reason: event.reason,
           // A chunk can reach past the cut: hand its audio along, so the ending
           // segment gets right-hand context however the audio was chunked
@@ -348,7 +360,7 @@ export class StreamVad implements RealtimeSegmenterLike {
 
   private emitUntil(sample: number): void {
     const to = Math.min(sample, this.audio.end)
-    const info = { startSample: Math.max(this.emittedUpTo, this.audio.start) }
+    const info = { startSample: this.streamOffset + Math.max(this.emittedUpTo, this.audio.start) }
     const data = this.audio.read(this.emittedUpTo, to)
     if (to > this.emittedUpTo) this.emittedUpTo = to
     if (this.startPending) {
