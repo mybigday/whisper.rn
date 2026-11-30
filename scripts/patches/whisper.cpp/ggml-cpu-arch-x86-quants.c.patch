@@ -11,7 +11,7 @@ already guards itself upstream.)
  #define GGML_COMMON_IMPL_C
  #include "ggml-common.h"
  #include "ggml-quants.h"
-@@ -4106,3 +4109,5 @@
+@@ -4188,3 +4191,5 @@
      ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
  #endif
  }

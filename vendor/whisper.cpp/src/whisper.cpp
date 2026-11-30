@@ -1,5 +1,6 @@
 #include "whisper.h"
 #include "whisper-arch.h"
+#include "whisper-logging.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -106,36 +107,11 @@ static void byteswap_tensor(ggml_tensor * tensor) {
 #define BYTESWAP_TENSOR(t) do {} while (0)
 #endif
 
-#ifdef __GNUC__
-#ifdef __MINGW32__
-#define WHISPER_ATTRIBUTE_FORMAT(...) __attribute__((format(gnu_printf, __VA_ARGS__)))
-#else
-#define WHISPER_ATTRIBUTE_FORMAT(...) __attribute__((format(printf, __VA_ARGS__)))
-#endif
-#else
-#define WHISPER_ATTRIBUTE_FORMAT(...)
-#endif
-
 //
 // logging
 //
 
-WHISPER_ATTRIBUTE_FORMAT(2, 3)
-static void whisper_log_internal        (ggml_log_level level, const char * format, ...);
 static void whisper_log_callback_default(ggml_log_level level, const char * text, void * user_data);
-
-#define WHISPER_LOG_ERROR(...) whisper_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
-#define WHISPER_LOG_WARN(...)  whisper_log_internal(GGML_LOG_LEVEL_WARN , __VA_ARGS__)
-#define WHISPER_LOG_INFO(...)  whisper_log_internal(GGML_LOG_LEVEL_INFO , __VA_ARGS__)
-
-// define this to enable verbose trace logging - useful for debugging purposes
-//#define WHISPER_DEBUG
-
-#if defined(WHISPER_DEBUG)
-#define WHISPER_LOG_DEBUG(...) whisper_log_internal(GGML_LOG_LEVEL_DEBUG, __VA_ARGS__)
-#else
-#define WHISPER_LOG_DEBUG(...)
-#endif
 
 #define WHISPER_ASSERT(x) \
     do { \
@@ -476,17 +452,17 @@ struct whisper_segment {
 };
 
 struct whisper_batch {
-    int32_t n_tokens;
+    int32_t n_tokens = 0;
 
-    whisper_token  *  token;
-    whisper_pos    *  pos;
-    int32_t        *  n_seq_id; // always 1, here for consistency with llama.cpp
-    whisper_seq_id ** seq_id;   // null terminated
-    int8_t         *  logits;
+    whisper_token  *  token    = nullptr;
+    whisper_pos    *  pos      = nullptr;
+    int32_t        *  n_seq_id = nullptr; // always 1, here for consistency with llama.cpp
+    whisper_seq_id ** seq_id   = nullptr;   // null terminated
+    int8_t         *  logits   = nullptr;
 };
 
 static struct whisper_batch whisper_batch_init(int32_t n_tokens, int32_t n_seq_max) {
-    whisper_batch batch = { 0, nullptr, nullptr, nullptr, nullptr, nullptr, };
+    whisper_batch batch;
 
     batch.token    = (whisper_token *  ) malloc(sizeof(whisper_token)    * (n_tokens));
     batch.pos      = (whisper_pos *)     malloc(sizeof(whisper_pos)      * (n_tokens));
@@ -868,7 +844,7 @@ struct whisper_state {
 
     whisper_mel mel;
 
-    whisper_batch batch = {}; // freed by whisper_free_state, also on early init failures
+    whisper_batch batch;
 
     whisper_decoder decoders[WHISPER_MAX_DECODERS];
 
@@ -932,9 +908,6 @@ struct whisper_state {
 
     // [EXPERIMENTAL] speed-up techniques
     int32_t exp_n_audio_ctx = 0; // 0 - use default
-
-    // audio context of the last encode, 0 - none yet (see whisper_encode_internal)
-    int32_t last_n_audio_ctx = 0;
 
     whisper_vad_context * vad_context = nullptr;
 
@@ -1018,6 +991,7 @@ static bool whisper_kv_cache_init(
     cache.buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!cache.buffer) {
         WHISPER_LOG_ERROR("%s: failed to allocate memory for the kv cache\n", __func__);
+        ggml_free(ctx);
         return false;
     }
 
@@ -1030,6 +1004,7 @@ static bool whisper_kv_cache_init(
 
 static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
     ggml_backend_buffer_free(cache.buffer);
+    cache.buffer = nullptr;
 }
 
 static bool whisper_kv_cache_find_slot(
@@ -1374,6 +1349,27 @@ static std::vector<ggml_backend_t> whisper_backend_init(const whisper_context_pa
     return result;
 }
 
+static bool whisper_backend_supports_buffers(const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_t> & buffers) {
+    for (ggml_backend_buffer_t buffer : buffers) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
+
+        bool supported = false;
+        for (ggml_backend_t backend : backends) {
+            if (ggml_backend_supports_buft(backend, buft)) {
+                supported = true;
+                break;
+            }
+        }
+
+        if (!supported) {
+            WHISPER_LOG_ERROR("%s: no backend can use the weights in buffer type %s\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+    }
+
+    return true;
+}
+
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
 static buft_list_t make_buft_list(whisper_context_params & params) {
@@ -1652,6 +1648,12 @@ static bool whisper_model_load(struct whisper_model_loader * loader, whisper_con
             vocab.token_nosp       += dt;
             vocab.token_not        += dt;
             vocab.token_beg        += dt;
+        }
+
+        // every special token id (token_beg is the largest) must be a valid index into the logits
+        if (vocab.n_vocab <= vocab.token_beg) {
+            WHISPER_LOG_ERROR("%s: invalid model (n_vocab = %d must be greater than token_beg = %d)\n", __func__, vocab.n_vocab, vocab.token_beg);
+            return false;
         }
 
         if (n_vocab < model.hparams.n_vocab) {
@@ -2097,8 +2099,6 @@ static struct ggml_cgraph * whisper_build_graph_encoder(
 
     WHISPER_ASSERT(!!kv_pad.buffer);
 
-    const int n_ctx_pad = GGML_PAD(n_ctx, 256);
-
     struct ggml_init_params params = {
         /*.mem_size   =*/ wstate.sched_encode.meta.size(),
         /*.mem_buffer =*/ wstate.sched_encode.meta.data(),
@@ -2193,22 +2193,22 @@ static struct ggml_cgraph * whisper_build_graph_encoder(
 
             if (wctx.params.flash_attn) {
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0,
-                            ggml_view_2d(ctx0, kv_pad.k, n_state, n_ctx_pad, ggml_element_size(kv_pad.k)*n_state, 0),
+                            ggml_view_2d(ctx0, kv_pad.k, n_state, n_ctx, ggml_element_size(kv_pad.k)*n_state, 0),
                             Kcur, kv_pad_idxs));
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0,
-                            ggml_view_2d(ctx0, kv_pad.v, n_state, n_ctx_pad, ggml_element_size(kv_pad.v)*n_state, 0),
+                            ggml_view_2d(ctx0, kv_pad.v, n_state, n_ctx, ggml_element_size(kv_pad.v)*n_state, 0),
                             Vcur, kv_pad_idxs));
 
                 struct ggml_tensor * K =
                     ggml_view_3d(ctx0, kv_pad.k,
-                            n_state_head, n_ctx_pad, n_head,
+                            n_state_head, n_ctx, n_head,
                             ggml_element_size(kv_pad.k)*n_state,
                             ggml_element_size(kv_pad.k)*n_state_head,
                             0);
 
                 struct ggml_tensor * V =
                     ggml_view_3d(ctx0, kv_pad.v,
-                            n_state_head, n_ctx_pad, n_head,
+                            n_state_head, n_ctx, n_head,
                             ggml_element_size(kv_pad.v)*n_state,
                             ggml_element_size(kv_pad.v)*n_state_head,
                             0);
@@ -2437,21 +2437,6 @@ static bool whisper_encode_internal(
     ggml_abort_callback   abort_callback,
                    void * abort_callback_data) {
     const int64_t t_start_us = ggml_time_us();
-
-    // The flash-attn encoder and cross-attention read GGML_PAD(n_ctx, 256) rows of kv_pad / kv_cross
-    // without a mask, but only the first n_ctx rows are written. When the audio context changes
-    // between encodes, rows left over from the previous one would leak into the attention, so
-    // restore the zero padding of a fresh state.
-    {
-        const int n_ctx = wstate.exp_n_audio_ctx > 0 ? wstate.exp_n_audio_ctx : wctx.model.hparams.n_audio_ctx;
-
-        if (wctx.params.flash_attn && wstate.last_n_audio_ctx != 0 && wstate.last_n_audio_ctx != n_ctx) {
-            ggml_backend_buffer_clear(wstate.kv_pad.buffer, 0);
-            ggml_backend_buffer_clear(wstate.kv_cross.buffer, 0);
-        }
-
-        wstate.last_n_audio_ctx = n_ctx;
-    }
 
     // conv
     {
@@ -2817,14 +2802,14 @@ static struct ggml_cgraph * whisper_build_graph_decoder(
             if (wctx.params.flash_attn) {
                 struct ggml_tensor * Kcross =
                     ggml_view_3d(ctx0, wstate.kv_cross.k,
-                            n_state_head, n_audio_ctx_pad, n_head,
+                            n_state_head, n_audio_ctx, n_head,
                             ggml_element_size(wstate.kv_cross.k)*n_state,
                             ggml_element_size(wstate.kv_cross.k)*n_state_head,
                             ggml_element_size(wstate.kv_cross.k)*n_state*n_audio_ctx_pad*il);
 
                 struct ggml_tensor * Vcross =
                     ggml_view_3d(ctx0, wstate.kv_cross.v,
-                            n_state_head, n_audio_ctx_pad, n_head,
+                            n_state_head, n_audio_ctx, n_head,
                             ggml_element_size(wstate.kv_cross.v)*n_state,
                             ggml_element_size(wstate.kv_cross.v)*n_state_head,
                             ggml_element_size(wstate.kv_cross.v)*n_state*n_audio_ctx_pad*il);
@@ -3542,6 +3527,11 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         return nullptr;
     }
 
+    if (!whisper_backend_supports_buffers(state->backends, ctx->model.buffers)) {
+        whisper_free_state(state);
+        return nullptr;
+    }
+
     // at this point, we don't know yet how many decoders will be used
     // later during decoding, if more decoders are used, we will recreate the KV cache respectively
     state->kv_self_n_dec = 1;
@@ -3601,7 +3591,6 @@ struct whisper_state * whisper_init_state(whisper_context * ctx) {
         const size_t memory_size = aheads_masks_nbytes(state->aheads_masks);
         WHISPER_LOG_INFO("%s: alignment heads masks size = %zu B\n", __func__, memory_size);
     }
-
 
 #ifdef WHISPER_USE_COREML
     if (ctx->params.use_coreml) {
@@ -6726,7 +6715,7 @@ static whisper_token_data whisper_sample_token(
       const whisper_decoder & decoder,
                        bool   best) {
     whisper_token_data result = {
-        0, 0, 0.0f, 0.0f, 0.0f, 0.0f, -1, -1, -1, 0.0f,
+        0, 0, 0.0f, 0.0f, 0.0f, 0.0f, -1, -1, -1, 0.0f, -1,
     };
 
     const auto & vocab = ctx.vocab;
@@ -6787,28 +6776,9 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
     const auto & vocab = ctx.vocab;
 
     const auto & probs    = decoder.probs;
-    const auto & logits   = decoder.logits;
     const auto & logprobs = decoder.logprobs;
 
     const int n_logits = vocab.n_vocab;
-
-    auto & logits_id = decoder.logits_id;
-
-    logits_id.resize(n_logits);
-    for (int i = 0; i < n_logits; ++i) {
-        logits_id[i].first = logits[i];
-        logits_id[i].second = i;
-    }
-
-    {
-        using pair_type = std::remove_reference<decltype(logits_id)>::type::value_type;
-        std::partial_sort(
-                logits_id.begin(),
-                logits_id.begin() + k, logits_id.end(),
-                [](const pair_type & a, const pair_type & b) {
-            return a.first > b.first;
-        });
-    }
 
     std::vector<whisper_token_data> result;
     result.reserve(k);
@@ -6844,7 +6814,7 @@ static std::vector<whisper_token_data> whisper_sample_token_topk(
         const auto id = dist(decoder.rng);
         //printf("XXX %d %d %f %f %f %f\n", id, tid, probs[id], logprobs[id], pt, ptsum);
 
-        result.push_back({ id, tid, probs[id], logprobs[id], pt, ptsum, -1, -1, -1, 0.0f, });
+        result.push_back({ id, tid, probs[id], logprobs[id], pt, ptsum, -1, -1, -1, 0.0f, -1, });
 
         if (result[i].id >= vocab.token_beg) {
             result[i].tid = result[i].id;
@@ -6904,6 +6874,12 @@ static void whisper_sequence_score(
     }
 }
 
+static void whisper_state_clear_vad(struct whisper_state * state) {
+    state->vad_segments.clear();
+    state->vad_mapping_table.clear();
+    state->has_vad_segments = false;
+}
+
 static bool whisper_vad(
         struct whisper_context * ctx,
           struct whisper_state * state,
@@ -6914,9 +6890,8 @@ static bool whisper_vad(
     WHISPER_LOG_INFO("%s: VAD is enabled, processing speech segments only\n", __func__);
     int filtered_n_samples = 0;
 
-    // Clear any existing mapping table
-    state->vad_mapping_table.clear();
-    state->has_vad_segments = false;
+    // Clear any existing VAD state
+    whisper_state_clear_vad(state);
 
     if (state->vad_context == nullptr) {
         struct whisper_vad_context_params vad_ctx_params = whisper_vad_default_context_params();
@@ -7149,7 +7124,11 @@ int whisper_full_with_state(
             }
         }
 
-        const auto lang_id = whisper_lang_auto_detect_internal(ctx, state, 0, params.n_threads, probs.data(), params.abort_callback, params.abort_callback_user_data);
+        // detect the language at the requested offset, so that it matches the audio that will be transcribed
+        // if the offset is outside of the audio fall back to 0 and let the "input is too short" check below handle it
+        const int lang_offset_ms = (params.offset_ms >= 0 && params.offset_ms/10 < state->mel.n_len_org) ? params.offset_ms : 0;
+
+        const auto lang_id = whisper_lang_auto_detect_internal(ctx, state, lang_offset_ms, params.n_threads, probs.data(), params.abort_callback, params.abort_callback_user_data);
         if (lang_id < 0) {
             WHISPER_LOG_ERROR("%s: failed to auto-detect language\n", __func__);
             return -3;
@@ -7173,8 +7152,10 @@ int whisper_full_with_state(
         }
     }
 
+    const int n_len = whisper_n_len_from_state(state);
     const int seek_start = params.offset_ms/10;
-    const int seek_end = params.duration_ms == 0 ? whisper_n_len_from_state(state) : seek_start + params.duration_ms/10;
+    const int seek_end = params.duration_ms == 0 ? n_len : std::min(seek_start + params.duration_ms/10, n_len);
+    const int audio_len = n_samples > 0 ? (int) ((100LL * n_samples) / WHISPER_SAMPLE_RATE) : n_len;
 
     // if length of spectrogram is less than 100ms (10 frames), then return
     // basically don't process anything that is less than 100ms
@@ -7469,13 +7450,20 @@ int whisper_full_with_state(
 
                     // overallocate to workaround KV cache fragmentation issues
                     const int factor = n_decoders_cur > 1 ? n_decoders_cur + 2 : 1;
+                    const int n_ctx  = GGML_PAD(ctx->model.hparams.n_text_ctx, 256);
 
                     if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
                                 ctx->model.hparams.n_text_state,
                                 ctx->model.hparams.n_text_layer,
-                                GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
+                                n_ctx*factor)) {
                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
-                        whisper_free_state(state);
+                        // Re-init the kv cache to its initial state as we freed it above.
+                        if (!whisper_kv_cache_init(state->kv_self, state->backends[0], ctx->itype,
+                                    ctx->model.hparams.n_text_state,
+                                    ctx->model.hparams.n_text_layer,
+                                    n_ctx)) {
+                            WHISPER_LOG_ERROR("%s: failed to restore the default KV cache\n", __func__);
+                        }
                         return -7;
                     }
 
@@ -7975,7 +7963,7 @@ int whisper_full_with_state(
                     }
 
                     if (tokens_cur[i].id > whisper_token_beg(ctx) && !params.single_segment) {
-                        const auto t1 = seek + 2*(tokens_cur[i].tid - whisper_token_beg(ctx));
+                        const auto t1 = std::min(seek + 2*(tokens_cur[i].tid - whisper_token_beg(ctx)), audio_len);
 
                         if (!text.empty()) {
                             const auto tt0 = t0;
@@ -8026,7 +8014,7 @@ int whisper_full_with_state(
                 }
 
                 if (!text.empty()) {
-                    const auto t1 = seek + seek_delta;
+                    const auto t1 = std::min(seek + seek_delta, audio_len);
 
                     const auto tt0 = t0;
                     const auto tt1 = t1;
@@ -8122,6 +8110,8 @@ int whisper_full(
         }
         samples = vad_samples.data();
         n_samples = vad_samples.size();
+    } else {
+        whisper_state_clear_vad(ctx->state);
     }
     return whisper_full_with_state(ctx, ctx->state, params, samples, n_samples);
 }
@@ -8145,10 +8135,13 @@ int whisper_full_parallel(
             return -1;
         }
         if (vad_samples.empty()) {
+            ctx->state->result_all.clear();
             return 0;
         }
         samples = vad_samples.data();
         n_samples = vad_samples.size();
+    } else {
+        whisper_state_clear_vad(ctx->state);
     }
     int ret = 0;
 
@@ -8220,6 +8213,7 @@ int whisper_full_parallel(
                 if (token.t0 >= 0) token.t0 += chunk_offset_t;
                 if (token.t1 >= 0) token.t1 += chunk_offset_t;
                 if (token.t_dtw >= 0) token.t_dtw += chunk_offset_t;
+                if (token.t_dtw_start >= 0) token.t_dtw_start += chunk_offset_t;
             }
 
             // make sure that segments are not overlapping
@@ -8493,6 +8487,30 @@ int64_t whisper_full_get_token_t1_from_state(struct whisper_state * state, int i
 
 int64_t whisper_full_get_token_t1(struct whisper_context * ctx, int i_segment, int i_token) {
     return whisper_full_get_token_t1_from_state(ctx->state, i_segment, i_token);
+}
+
+int64_t whisper_full_get_token_dtw_t0_from_state(struct whisper_state * state, int i_segment, int i_token) {
+    const int64_t t0 = state->result_all[i_segment].tokens[i_token].t_dtw_start;
+    if (t0 < 0 || !state->has_vad_segments || state->vad_segments.empty()) {
+        return t0;
+    }
+    return whisper_map_token_time_segment_aware(t0, state->vad_segments);
+}
+
+int64_t whisper_full_get_token_dtw_t0(struct whisper_context * ctx, int i_segment, int i_token) {
+    return whisper_full_get_token_dtw_t0_from_state(ctx->state, i_segment, i_token);
+}
+
+int64_t whisper_full_get_token_dtw_t1_from_state(struct whisper_state * state, int i_segment, int i_token) {
+    const int64_t t1 = state->result_all[i_segment].tokens[i_token].t_dtw;
+    if (t1 < 0 || !state->has_vad_segments || state->vad_segments.empty()) {
+        return t1;
+    }
+    return whisper_map_token_time_segment_aware(t1, state->vad_segments);
+}
+
+int64_t whisper_full_get_token_dtw_t1(struct whisper_context * ctx, int i_segment, int i_token) {
+    return whisper_full_get_token_dtw_t1_from_state(ctx->state, i_segment, i_token);
 }
 
 int whisper_full_n_vad_segments_from_state(struct whisper_state * state) {
@@ -9471,8 +9489,10 @@ static void whisper_exp_compute_token_level_timestamps_dtw(
 
     ggml_tensor * alignment = dtw_and_backtrace(gctx, w);
 
-    // Place timestamps on segments
+    // Place timestamps on segments. Each step of the path to the next row ends the
+    // current text token and starts the next one; the first one starts at seek.
     int32_t last_v = 0;
+    int64_t last_t = seek;
     auto seg_i = state->result_all.begin() + i_segment;
     const auto seg_end = seg_i + n_segments;
     auto tok_i = seg_i->tokens.begin();
@@ -9492,7 +9512,9 @@ static void whisper_exp_compute_token_level_timestamps_dtw(
                 }
             }
 
+            tok_i->t_dtw_start = last_t;
             tok_i->t_dtw = timestamp;
+            last_t = timestamp;
             ++tok_i;
             if (tok_i == seg_i->tokens.end()) {
                 ++seg_i;
@@ -9530,7 +9552,10 @@ const char * whisper_version(void) {
 }
 
 GGML_ATTRIBUTE_FORMAT(2, 3)
-static void whisper_log_internal(ggml_log_level level, const char * format, ...) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+void whisper_log_internal(ggml_log_level level, const char * format, ...) {
     va_list args;
     va_start(args, format);
     char buffer[1024];

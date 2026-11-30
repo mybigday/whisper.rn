@@ -11,9 +11,9 @@ already guards itself upstream.)
  #define GGML_COMMON_IMPL_C
  #include "ggml-common.h"
  #include "ggml-quants.h"
-@@ -4317,3 +4320,5 @@
+@@ -4549,3 +4552,5 @@
+     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
  #endif
  }
- 
 +
 +#endif // arch guard

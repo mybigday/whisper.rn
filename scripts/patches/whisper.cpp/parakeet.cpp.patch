@@ -1,0 +1,64 @@
+Fail the init instead of aborting when the GPU backend cannot be initialized.
+The weights get their buffers at model load (Metal on Apple devices), before
+parakeet_init_state initializes the backends. If the GPU backend then fails
+(e.g. ggml_metal_init returns NULL), the backend list holds only the CPU, no
+backend can use the weight buffers, and ggml_backend_sched aborts on the first
+graph ("pre-allocated tensor in a buffer that cannot run the operation"), which
+kills the app instead of rejecting initParakeet(). whisper.cpp got this check
+upstream in #4155 (issue #4147, whisper.rn #348); parakeet.cpp did not.
+parakeet_state::batch is value-initialized because this failure path runs
+parakeet_free_state before parakeet_batch_init.
+--- a/src/parakeet.cpp
++++ b/src/parakeet.cpp
+@@ -421,7 +421,7 @@
+ 
+     parakeet_mel mel;
+ 
+-    parakeet_batch batch;
++    parakeet_batch batch = {}; // freed by parakeet_free_state, also on early init failures
+ 
+     int n_frames = 0;
+ 
+@@ -889,6 +889,30 @@
+     return result;
+ }
+ 
++// whisper.rn: the weights get their buffers at model load, before the backends are
++// initialized. When the GPU backend then fails to initialize, no backend can use the
++// weights and the scheduler aborts on them (as whisper.cpp did before its #4155).
++static bool parakeet_backend_supports_buffers(const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_t> & buffers) {
++    for (ggml_backend_buffer_t buffer : buffers) {
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
++
++        bool supported = false;
++        for (ggml_backend_t backend : backends) {
++            if (ggml_backend_supports_buft(backend, buft)) {
++                supported = true;
++                break;
++            }
++        }
++
++        if (!supported) {
++            PARAKEET_LOG_ERROR("%s: no backend can use the weights in buffer type %s\n", __func__, ggml_backend_buft_name(buft));
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+ 
+ static buft_list_t make_buft_list(parakeet_context_params & params) {
+@@ -2956,6 +2980,11 @@
+         return nullptr;
+     }
+ 
++    if (!parakeet_backend_supports_buffers(state->backends, ctx->model.buffers)) {
++        parakeet_free_state(state);
++        return nullptr;
++    }
++
+     const int batch_size = ctx->model.hparams.n_audio_ctx;
+ 
+     state->logits.reserve(ctx->vocab.n_vocab * batch_size);

@@ -214,6 +214,10 @@ function(build_rnwhisper_library target_name arch cpu_flags)
         target_sources(${variant_objects} PRIVATE
             ${RNWHISPER_GGML_HEXAGON_DIR}/ggml-hexagon.cpp
             ${RNWHISPER_GGML_HEXAGON_DIR}/htp-drv.cpp
+            ${RNWHISPER_GGML_HEXAGON_DIR}/htp-fusion.cpp
+            ${RNWHISPER_GGML_HEXAGON_DIR}/htp-kparams.cpp
+            ${RNWHISPER_GGML_HEXAGON_DIR}/htp-opnode.cpp
+            ${RNWHISPER_GGML_HEXAGON_DIR}/htp-repack.cpp
             ${RNWHISPER_HEXAGON_STUB_DIR}/htp_iface_stub.c
         )
         target_include_directories(${variant_objects} PRIVATE

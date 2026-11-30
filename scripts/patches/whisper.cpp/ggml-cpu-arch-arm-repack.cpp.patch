@@ -11,7 +11,7 @@ already guards itself upstream.)
  #define GGML_COMMON_IMPL_CPP
  #define GGML_COMMON_DECL_CPP
  #include "ggml-common.h"
-@@ -5463,3 +5466,5 @@
+@@ -6021,3 +6024,5 @@
  
      ggml_gemm_q1_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
  }

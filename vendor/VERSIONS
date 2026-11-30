@@ -6,8 +6,8 @@
 # line itself. See vendor/README.md.
 
 WHISPER_CPP_REPO=https://github.com/ggml-org/whisper.cpp
-WHISPER_CPP_REF=4afec37b797ab531aaf363208d79d541fbc17ff4
-WHISPER_CPP_COMMIT=4afec37b797ab531aaf363208d79d541fbc17ff4
+WHISPER_CPP_REF=9f255e3bcee6300e98c70815cb2b6ff95b30135a
+WHISPER_CPP_COMMIT=9f255e3bcee6300e98c70815cb2b6ff95b30135a
 
 VAD_CPP_REPO=https://github.com/mybigday/vad.cpp
 VAD_CPP_REF=adf856b7e68cc1fff8db5da2688e34b6fb46da7e

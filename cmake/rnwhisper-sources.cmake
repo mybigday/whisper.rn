@@ -83,7 +83,7 @@ set(RNWHISPER_GGML_METAL_DIR "${_ggml}/ggml-metal")
 file(GLOB RNWHISPER_GGML_METAL_SOURCES      CONFIGURE_DEPENDS ${_ggml}/ggml-metal/*.cpp ${_ggml}/ggml-metal/*.m)
 file(GLOB RNWHISPER_GGML_METAL_OBJC_SOURCES CONFIGURE_DEPENDS ${_ggml}/ggml-metal/*.m)  # need -fno-objc-arc
 
-# Hexagon (Android only). The host side is ggml-hexagon.cpp + htp-drv.cpp plus
+# Hexagon (Android only). The host side is ggml-hexagon.cpp + htp-*.cpp plus
 # the FastRPC stub that scripts/build-hexagon-htp.sh generates into htp/v73/;
 # the DSP side (htp/) is cross-compiled by that script into libggml-htp-*.so.
 set(RNWHISPER_GGML_HEXAGON_DIR "${_ggml}/ggml-hexagon")

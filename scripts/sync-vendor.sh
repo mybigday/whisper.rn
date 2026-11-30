@@ -47,6 +47,7 @@ WHISPER_CPP_PATHS=(
   src/CMakeLists.txt
   src/whisper.cpp
   src/whisper-arch.h
+  src/whisper-logging.h
   src/parakeet.cpp
   src/parakeet-arch.h
   src/coreml
@@ -295,9 +296,21 @@ generate_version_file() {
   log "Generating src/version.json and ggml-version.h (whisper $whisper_version, ggml $ggml_version, commit $build_commit)"
   printf '{"version":"%s","ggmlVersion":"%s","commit":"%s"}\n' \
     "$whisper_version" "$ggml_version" "$build_commit" > "$ROOT_DIR/src/version.json"
+  local ggml_major ggml_minor ggml_patch
+  IFS=. read -r ggml_major ggml_minor ggml_patch <<< "$ggml_version"
+  local version_header="$VENDOR_DIR/whisper.cpp/ggml/src/ggml-version.h"
   sed -e "s|@GGML_VERSION@|$ggml_version|g" \
       -e "s|@GGML_BUILD_COMMIT@|$build_commit|g" \
-      "$VENDOR_DIR/whisper.cpp/ggml/src/ggml-version.h.in" > "$VENDOR_DIR/whisper.cpp/ggml/src/ggml-version.h"
+      -e "s|@GGML_VERSION_MAJOR@|$ggml_major|g" \
+      -e "s|@GGML_VERSION_MINOR@|$ggml_minor|g" \
+      -e "s|@GGML_VERSION_PATCH@|$ggml_patch|g" \
+      "$version_header.in" > "$version_header"
+  # A placeholder upstream added since would otherwise reach the compiler as is.
+  if grep -q '@[A-Za-z_]*@' "$version_header"; then
+    echo "ggml-version.h.in has placeholders this script does not fill:" >&2
+    grep -o '@[A-Za-z_]*@' "$version_header" | sort -u >&2
+    exit 1
+  fi
 }
 
 sync_dep whisper.cpp WHISPER_CPP

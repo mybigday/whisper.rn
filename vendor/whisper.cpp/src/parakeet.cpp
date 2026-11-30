@@ -421,7 +421,7 @@ struct parakeet_state {
 
     parakeet_mel mel;
 
-    parakeet_batch batch;
+    parakeet_batch batch = {}; // freed by parakeet_free_state, also on early init failures
 
     int n_frames = 0;
 
@@ -887,6 +887,30 @@ static std::vector<ggml_backend_t> parakeet_backend_init(const parakeet_context_
     result.push_back(backend_cpu);
 
     return result;
+}
+
+// whisper.rn: the weights get their buffers at model load, before the backends are
+// initialized. When the GPU backend then fails to initialize, no backend can use the
+// weights and the scheduler aborts on them (as whisper.cpp did before its #4155).
+static bool parakeet_backend_supports_buffers(const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_t> & buffers) {
+    for (ggml_backend_buffer_t buffer : buffers) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
+
+        bool supported = false;
+        for (ggml_backend_t backend : backends) {
+            if (ggml_backend_supports_buft(backend, buft)) {
+                supported = true;
+                break;
+            }
+        }
+
+        if (!supported) {
+            PARAKEET_LOG_ERROR("%s: no backend can use the weights in buffer type %s\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+    }
+
+    return true;
 }
 
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -1855,7 +1879,7 @@ static struct ggml_cgraph * parakeet_build_graph_encode(parakeet_context & pctx,
                     size_t offset = rel_pos_scores->nb[0] * (center+1);
 
                     rel_pos_scores = ggml_view_3d(ctx0, rel_pos_scores,
-                                                  n_frame, pos_window, n_head_cur,
+                                                  n_frame, n_frame, n_head_cur,
                                                   (pos_window) * 4,
                                                   rel_pos_scores->nb[2],
                                                   offset);
@@ -2952,6 +2976,11 @@ struct parakeet_state * parakeet_init_state(parakeet_context * ctx) {
     state->backends = parakeet_backend_init(ctx->params);
     if (state->backends.empty()) {
         PARAKEET_LOG_ERROR("%s: parakeet_backend_init() failed\n", __func__);
+        parakeet_free_state(state);
+        return nullptr;
+    }
+
+    if (!parakeet_backend_supports_buffers(state->backends, ctx->model.buffers)) {
         parakeet_free_state(state);
         return nullptr;
     }
