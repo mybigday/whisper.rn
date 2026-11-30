@@ -100,6 +100,12 @@ const { result } = await promise
 // result: (The inference text result from audio file)
 ```
 
+Whisper always encodes a 30 s window. For short clips, `audioCtx` shrinks the encoder context to speed things up, at some cost in accuracy: pass a fixed size (0 = model default, up to 1500 for stock models), or `'auto'` to fit it to the input length (~2 s of headroom, aligned to 64, at least 256, capped at the model's context). It works for `transcribe()`, `transcribeData()` and `RealtimeTranscriber`'s `transcribeOptions`. It is ignored (full context) while the Core ML encoder is active on iOS, since that model has a fixed 30 s input.
+
+```js
+const { promise } = whisperContext.transcribeData(pcmBuffer, { audioCtx: 'auto' })
+```
+
 Each segment also carries `noSpeechProb` and `avgLogprob` (the mean log probability of its tokens), signals to drop hallucinated text on silence or noise; pick thresholds for your model and audio. With `language: 'auto'`, `languageProb` is the probability of the detected language. `includeTokens: true` adds the segment's text tokens (a character split across tokens, common in CJK, comes with the token that completes it; the others get empty text). Their times need either `tokenTimestamps: true` (`t0`/`t1`) or a context created with `dtwAheadsPreset` (`tDtw`, aligned from the attention weights and more accurate; not available with flash attention, see `whisperContext.dtw`):
 
 ```js
