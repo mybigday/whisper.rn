@@ -17,7 +17,7 @@ import type {
   VadSegment,
 } from './NativeRNWhisper'
 import { version } from './version.json'
-import { pcmPeak, toPcm16ArrayBuffer } from './utils/pcm'
+import { toPcm16ArrayBuffer } from './utils/pcm'
 
 type NativeConstants = {
   useCoreML?: boolean
@@ -243,14 +243,6 @@ export interface TranscribeFileOptions extends TranscribeOptions {
   onNewSegments?: (result: TranscribeNewSegmentsResult) => void
 }
 
-export interface TranscribeDataOptions extends TranscribeFileOptions {
-  peakThreshold?: number
-}
-
-export type TranscribeDataResult = TranscribeResult & {
-  skipped?: 'silence'
-}
-
 export type BenchResult = {
   config: string
   nThreads: number
@@ -355,17 +347,19 @@ export class WhisperContext {
   }
 
   /**
-   * Transcribe audio data (base64 encoded float32 PCM data or ArrayBuffer)
+   * Transcribe raw audio data (mono, 16 kHz): signed 16-bit PCM as a base64
+   * string, an `ArrayBuffer` / `Uint8Array` of its bytes or an `Int16Array` of
+   * samples, or a `Float32Array` of samples in -1..1
    */
   transcribeData(
-    data: string | ArrayBuffer | Int16Array | Float32Array,
-    options: TranscribeDataOptions = {},
+    data: string | ArrayBuffer | Uint8Array | Int16Array | Float32Array,
+    options: TranscribeFileOptions = {},
   ): {
     stop: () => Promise<void>
-    promise: Promise<TranscribeDataResult>
+    promise: Promise<TranscribeResult>
   } {
     const { whisperTranscribeData } = getJsi()
-    const { onProgress, peakThreshold, ...rest } = options
+    const { onProgress, ...rest } = options
     let lastProgress = 0
     const progressCallback = onProgress
       ? (progress: number) => {
@@ -373,33 +367,9 @@ export class WhisperContext {
           onProgress(progress)
         }
       : undefined
-    const audioData =
-      typeof data === 'string'
-        ? decodeBase64ToArrayBuffer(data)
-        : toPcm16ArrayBuffer(data)
-
-    if (peakThreshold !== undefined) {
-      if (
-        !Number.isFinite(peakThreshold) ||
-        peakThreshold < 0 ||
-        peakThreshold > 1
-      ) {
-        throw new Error('peakThreshold must be between 0 and 1')
-      }
-
-      if (pcmPeak(audioData) < peakThreshold) {
-        return {
-          stop: async () => {},
-          promise: Promise.resolve({
-            result: '',
-            language: '',
-            segments: [],
-            isAborted: false,
-            skipped: 'silence' as const,
-          }),
-        }
-      }
-    }
+    const audioData = toPcm16ArrayBuffer(
+      typeof data === 'string' ? decodeBase64ToArrayBuffer(data) : data,
+    )
 
     const task = this.runTranscription(
       (jobId) =>
@@ -829,7 +799,7 @@ export class WhisperVadContext {
   }
 
   /**
-   * Detect speech segments in raw audio data (base64 encoded float32 PCM data or ArrayBuffer)
+   * Detect speech segments in raw audio data (base64 encoded signed 16-bit PCM data or ArrayBuffer)
    */
   async detectSpeechData(
     audioData: string | ArrayBuffer,

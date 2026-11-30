@@ -117,15 +117,11 @@ segments[0].tokens.forEach(({ text, p, tDtw }) => console.log(text, p, tDtw / 10
 
 ### Raw PCM input
 
-`transcribeData` accepts base64 encoded PCM, `ArrayBuffer`, `Int16Array`, and `Float32Array`. Audio must be mono at 16 kHz. `Int16Array` and `ArrayBuffer` input is signed 16-bit PCM. `Float32Array` samples in -1..1 are converted to signed 16-bit PCM.
-
-A `peakThreshold` option in 0..1 drops buffers whose peak amplitude is below the threshold before inference. The returned result has an empty `result` and `skipped: 'silence'`. This is a cheap peak gate, not voice activity detection: quiet speech can be dropped and loud noise can pass. Use `WhisperVadContext` when you need model-based VAD.
+`whisperContext.transcribeData()` takes mono 16 kHz audio as signed 16-bit little-endian PCM (a base64 string, an `ArrayBuffer` or `Uint8Array` of the bytes, or an `Int16Array` of samples) or as a `Float32Array` of samples in -1..1, which is converted to 16-bit PCM (values outside the range saturate).
 
 ```js
-const { promise } = context.transcribeData(pcm, {
-  peakThreshold: 0.01,
-})
-const { result, skipped } = await promise
+const { promise } = whisperContext.transcribeData(float32Samples, options)
+const { result } = await promise
 ```
 
 ## NVIDIA Parakeet TDT
