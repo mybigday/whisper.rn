@@ -1538,19 +1538,49 @@ size_t completeUtf8Length(const std::string &text) {
     return size;
 }
 
-// Replace malformed UTF-8 with U+FFFD so it can become a JS string
+// Length of the well-formed UTF-8 sequence at text[i], 0 if none starts there.
+// The second byte's range rules out what the bit patterns alone let through
+// (Unicode, Table 3-7): overlong forms, UTF-16 surrogates and code points above
+// U+10FFFF.
+size_t utf8SequenceLength(const std::string &text, size_t i) {
+    // 0 past the end, which is no continuation byte
+    const auto byte = [&](size_t k) {
+        return i + k < text.size() ? static_cast<unsigned char>(text[i + k]) : 0;
+    };
+    const auto tail = [&](size_t k) { return (byte(k) & 0xC0) == 0x80; };
+    const auto second = [&](unsigned char low, unsigned char high) {
+        return byte(1) >= low && byte(1) <= high;
+    };
+    if (i >= text.size()) {
+        return 0;
+    }
+    const unsigned char lead = byte(0);
+    if (lead < 0x80) {
+        return 1;
+    }
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        return tail(1) ? 2 : 0;
+    }
+    if (lead >= 0xE0 && lead <= 0xEF) {
+        const bool ok = lead == 0xE0 ? second(0xA0, 0xBF) : lead == 0xED ? second(0x80, 0x9F) : tail(1);
+        return ok && tail(2) ? 3 : 0;
+    }
+    if (lead >= 0xF0 && lead <= 0xF4) {
+        const bool ok = lead == 0xF0 ? second(0x90, 0xBF) : lead == 0xF4 ? second(0x80, 0x8F) : tail(1);
+        return ok && tail(2) && tail(3) ? 4 : 0;
+    }
+    // A continuation byte, or a byte no UTF-8 text contains (C0, C1, F5..FF)
+    return 0;
+}
+
+// Replace malformed UTF-8 with U+FFFD (one per byte) so it can become a JS string
 std::string sanitizeUtf8(const std::string &text) {
     std::string out;
     out.reserve(text.size());
     size_t i = 0;
     while (i < text.size()) {
-        const unsigned char c = static_cast<unsigned char>(text[i]);
-        const size_t length = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
-        bool valid = length > 0 && i + length <= text.size();
-        for (size_t k = 1; valid && k < length; ++k) {
-            valid = (static_cast<unsigned char>(text[i + k]) & 0xC0) == 0x80;
-        }
-        if (valid) {
+        const size_t length = utf8SequenceLength(text, i);
+        if (length > 0) {
             out.append(text, i, length);
             i += length;
         } else {
@@ -1576,7 +1606,8 @@ std::vector<SegmentData> readSegments(
 
     segments.reserve(static_cast<size_t>(count - start));
     for (int index = start; index < count; ++index) {
-        std::string text = whisper_full_get_segment_text(context, index);
+        // Raw token bytes: a segment can end inside a character (max_tokens, max_len)
+        std::string text = sanitizeUtf8(whisper_full_get_segment_text(context, index));
         if (tdrzEnable && whisper_full_get_segment_speaker_turn_next(context, index)) {
             text += " [SPEAKER_TURN]";
         }
@@ -1663,7 +1694,7 @@ TranscribeResultData buildParakeetTranscribeResult(
     for (int index = 0; index < count; ++index) {
         const char *segmentText =
             parakeet_full_get_segment_text(context, index);
-        std::string text = segmentText ? segmentText : "";
+        std::string text = sanitizeUtf8(segmentText ? segmentText : "");
         result.result.append(text);
         result.segments.push_back({
             std::move(text),
@@ -1862,7 +1893,7 @@ void forwardLogToJs(enum ggml_log_level level, const char *text, void *) {
         levelText = "warn";
     }
 
-    std::string message = text ? text : "";
+    std::string message = sanitizeUtf8(text ? text : "");
     invokeAsyncTracked(invoker, -1, [handler, runtime, levelText, message](bool shouldProceed) {
         if (!shouldProceed) {
             return;
