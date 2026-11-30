@@ -3,7 +3,7 @@ import { TurboModuleRegistry } from 'react-native'
 
 // Common transcribe options
 export type TranscribeOptions = {
-  /** Spoken language (Default: 'auto' for auto-detect) */
+  /** Spoken language code, or 'auto' to detect it (Default: 'en') */
   language?: string
   /** Translate from source language to english (Default: false) */
   translate?: boolean
@@ -17,6 +17,9 @@ export type TranscribeOptions = {
    * The job then runs on a ggml threadpool of maxThreads threads
    * placed on these CPUs. Android only: ignored on iOS, which has no thread affinity.
    * Not supported with nProcessors > 1. An invalid mask rejects the call.
+   * With dtwAheadsPreset, the alignment graph of the DTW token timestamps does
+   * not use that threadpool: it runs on ggml's default 4 threads, which stay on
+   * these CPUs but follow neither maxThreads nor cpu_strict.
    */
   cpu_mask?: string
   /** Strict CPU placement: one compute thread per CPU of cpu_mask, in order (Default: false). Requires cpu_mask. */
@@ -109,7 +112,7 @@ export type TranscribeToken = {
 export type TranscribeResult = {
   result: string
   language: string
-  /** Whisper: probability of the language when it was auto-detected (`language` unset or 'auto') */
+  /** Whisper: probability of the language when it was auto-detected (`language: 'auto'`) */
   languageProb?: number
   segments: Array<{
     text: string

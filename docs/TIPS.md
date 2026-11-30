@@ -31,3 +31,5 @@ context.transcribe(file, { maxThreads: 2, cpu_mask: '0xC0', cpu_strict: true })
 ```
 
 The CPU numbering is device-specific (on most big.LITTLE SoCs the highest numbers are the big cores). The options only take effect on Android: iOS does not support thread affinity, so they are ignored there. They cannot be combined with `nProcessors > 1`. Without `cpu_mask`, transcription threads behave as before.
+
+With a context created with `dtwAheadsPreset`, the small alignment graph of the DTW token timestamps does not use that threadpool: for each decoding window it runs on ggml's default 4 threads, whatever `maxThreads` is. They inherit the mask, so they stay on the chosen cores, but `cpu_strict` does not place them one per core.
