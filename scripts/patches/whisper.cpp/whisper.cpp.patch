@@ -2,6 +2,15 @@ Apply audio_ctx (and the Core ML full-context fallback) before language
 detection: detection encodes too, and used the previous call's audio context
 (the full 30 s on the first call).
 
+Keep the probability of the auto-detected language (whisper_full_lang_prob, see
+whisper.h.patch); whisper_full() only logged it.
+
+No-speech probability: whisper_full read it from logits row 0, but the first
+decode only wrote the last prompt position, so the row was stale (with
+language detection it happened to hold the detection's <|startoftranscript|>
+logits, otherwise near 0). Request the logits at the <|startoftranscript|>
+position, as OpenAI's whisper reads them, and read that row.
+
 Honour whisper_context_params.use_coreml (see whisper.h.patch) when loading the
 Core ML encoder, and fix a %ld/size_t format mismatch that warns on Apple targets.
 
@@ -32,6 +41,13 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
   whisper_free_state when a backend, KV cache or compute buffer cannot be
   allocated, which runs before whisper_batch_init and used to free the
   uninitialized batch pointers (scudo abort on Android).
+
+CPU threadpool (whisper_full_params.threadpool, see whisper.h.patch):
+whisper_full_with_state attaches the caller's pool to the state's CPU backend
+for the call and detaches it on every return path, since the backends outlive
+the call and the caller frees the pool afterwards. ggml_backend_set_n_threads still
+sets the per-graph thread count. whisper_full_parallel keeps the pool for the
+calling thread's chunk only, because one pool cannot run two graphs at once.
 --- a/src/whisper.cpp
 +++ b/src/whisper.cpp
 @@ -868,7 +868,7 @@
@@ -147,10 +163,11 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
  
                  struct ggml_tensor * K =
                      ggml_view_3d(ctx0, kv_pad.k,
-@@ -2333,6 +2348,14 @@
+@@ -2332,6 +2347,14 @@
+     };
  
      struct ggml_context * ctx0 = ggml_init(params);
- 
++
 +    // flash-attn: cross K/V are written with SET_ROWS (row i <- encoder position i)
 +    struct ggml_tensor * cross_idxs = nullptr;
 +    if (wctx.params.flash_attn) {
@@ -158,10 +175,9 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
 +        ggml_set_name(cross_idxs, "cross_idxs");
 +        ggml_set_input(cross_idxs);
 +    }
-+
+ 
      ggml_cgraph * gf = ggml_new_graph(ctx0);
  
-     struct ggml_tensor * cur = ggml_view_tensor(ctx0, wstate.embd_enc);
 @@ -2362,10 +2385,12 @@
          struct ggml_tensor * v;
  
@@ -323,21 +339,21 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
 -        WHISPER_LOG_INFO("%s: alignment heads masks size = %ld B\n", __func__, memory_size);
 +        WHISPER_LOG_INFO("%s: alignment heads masks size = %zu B\n", __func__, memory_size);
      }
- 
 +
+ 
  #ifdef WHISPER_USE_COREML
 +    if (ctx->params.use_coreml) {
      const auto path_coreml = whisper_get_coreml_path_encoder(ctx->path_model);
  
      WHISPER_LOG_INFO("%s: loading Core ML model from '%s'\n", __func__, path_coreml.c_str());
-@@ -3533,6 +3620,7 @@
+@@ -3532,6 +3619,7 @@
+ #endif
      } else {
          WHISPER_LOG_INFO("%s: Core ML model loaded\n", __func__);
-     }
 +    }
+     }
  #endif
  
- #ifdef WHISPER_USE_VITISAI
 @@ -3713,6 +3801,7 @@
  struct whisper_context_params whisper_context_default_params() {
      struct whisper_context_params result = {
@@ -402,7 +418,63 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
      }
  
      // load weights
-@@ -6980,6 +7074,7 @@
+@@ -6172,6 +6266,8 @@
+         /*.vad_model_path              =*/ nullptr,
+ 
+         /* vad_params =*/ whisper_vad_default_params(),
++
++        /*.threadpool =*/ nullptr,
+     };
+ 
+     switch (strategy) {
+@@ -6969,6 +7065,40 @@
+     whisper_vad_free_segments(vad_segments);
+     return true;
+ }
++
++// Attaches whisper_full_params.threadpool to the state's CPU backend for one
++// whisper_full_with_state call. The backends outlive the call, so the pool is
++// always detached on return: the caller frees it afterwards, and a later call
++// without a pool must not reach the freed one.
++struct whisper_threadpool_scope {
++    using set_threadpool_t = decltype(ggml_backend_cpu_set_threadpool) *;
++
++    std::vector<std::pair<ggml_backend_t, set_threadpool_t>> attached;
++
++    whisper_threadpool_scope(whisper_state & state, ggml_threadpool_t threadpool) {
++        if (threadpool == nullptr) {
++            return;
++        }
++        for (auto * backend : state.backends) {
++            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++            if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                continue;
++            }
++            auto set_threadpool_fn = (set_threadpool_t)
++                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cpu_set_threadpool");
++            if (set_threadpool_fn) {
++                set_threadpool_fn(backend, threadpool);
++                attached.emplace_back(backend, set_threadpool_fn);
++            }
++        }
++    }
++
++    ~whisper_threadpool_scope() {
++        for (auto & entry : attached) {
++            entry.second(entry.first, nullptr);
++        }
++    }
++};
+ 
+ int whisper_full_with_state(
+         struct whisper_context * ctx,
+@@ -6976,10 +7106,13 @@
+     struct whisper_full_params   params,
+                    const float * samples,
+                            int   n_samples) {
++    whisper_threadpool_scope threadpool_scope(*state, params.threadpool);
++
+     // clear old results
      auto & result_all = state->result_all;
  
      result_all.clear();
@@ -410,10 +482,12 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
  
      if (n_samples > 0) {
          // compute log mel spectrogram
-@@ -6989,6 +7084,22 @@
+@@ -6987,7 +7120,23 @@
+             WHISPER_LOG_ERROR("%s: failed to compute log mel spectrogram\n", __func__);
+             return -2;
          }
-     }
- 
++    }
++
 +    // before language detection, which encodes too (so is the bound check)
 +    if (params.audio_ctx > whisper_n_audio_ctx(ctx)) {
 +        WHISPER_LOG_ERROR("%s: audio_ctx is larger than the maximum allowed (%d > %d)\n", __func__, params.audio_ctx, whisper_n_audio_ctx(ctx));
@@ -427,13 +501,12 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
 +        WHISPER_LOG_WARN("%s: audio_ctx = %d is not supported by the Core ML encoder, using the full context (%d)\n",
 +                __func__, state->exp_n_audio_ctx, whisper_n_audio_ctx(ctx));
 +        state->exp_n_audio_ctx = 0;
-+    }
+     }
 +#endif
-+
+ 
      // auto-detect language if not specified
      if (params.language == nullptr || strlen(params.language) == 0 || strcmp(params.language, "auto") == 0 || params.detect_language) {
-         std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
-@@ -7006,6 +7117,7 @@
+@@ -7006,6 +7155,7 @@
              return -3;
          }
          state->lang_id = lang_id;
@@ -441,7 +514,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
          params.language = whisper_lang_str(lang_id);
  
          WHISPER_LOG_INFO("%s: auto-detected language: %s (p = %f)\n", __func__, params.language, probs[whisper_lang_id(params.language)]);
-@@ -7143,8 +7255,6 @@
+@@ -7143,8 +7293,6 @@
          WHISPER_LOG_ERROR("%s: audio_ctx is larger than the maximum allowed (%d > %d)\n", __func__, params.audio_ctx, whisper_n_audio_ctx(ctx));
          return -5;
      }
@@ -450,7 +523,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
      // these tokens determine the task that will be performed
      std::vector<whisper_token> prompt_init = { whisper_token_sot(ctx), };
  
-@@ -7338,6 +7448,12 @@
+@@ -7338,6 +7486,12 @@
  
                  whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
  
@@ -463,7 +536,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
                  if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
                      WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
                      return -8;
-@@ -7346,12 +7462,16 @@
+@@ -7346,12 +7500,16 @@
                  // Calculate no_speech probability after first decode.
                  // This has to be done before any logit filtering. Hence we cannot use the probs from the whisper_process_logits.
                  {
@@ -482,7 +555,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
                      state->no_speech_prob = probs[whisper_token_nosp(ctx)];
                  }
  
-@@ -7911,10 +8031,9 @@
+@@ -7911,10 +8069,9 @@
                      const int n_frames = std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek);
                      whisper_exp_compute_token_level_timestamps_dtw(
                              ctx, state, params, result_all.size() - n_segments, n_segments, seek, n_frames, 7, params.n_threads);
@@ -495,7 +568,17 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
                      }
                  }
              }
-@@ -8052,6 +8171,12 @@
+@@ -8021,6 +8178,9 @@
+         params_cur.progress_callback = nullptr;
+         params_cur.progress_callback_user_data = nullptr;
+ 
++        // a ggml threadpool runs one graph at a time; it stays with the calling thread
++        params_cur.threadpool = nullptr;
++
+         workers[i] = std::thread(whisper_full_with_state, ctx, states[i], std::move(params_cur), samples + start_samples, n_samples_cur);
+     }
+ 
+@@ -8052,6 +8212,12 @@
              // correct the segment timestamp taking into account the offset
              result.t0 += chunk_offset_t;
              result.t1 += chunk_offset_t;
@@ -508,7 +591,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
  
              // make sure that segments are not overlapping
              if (!ctx->state->result_all.empty()) {
-@@ -8117,6 +8242,14 @@
+@@ -8117,6 +8283,14 @@
      return ctx->state->lang_id;
  }
  
@@ -523,7 +606,7 @@ Hexagon (ggml-hexagon) support, needed until the equivalent lands upstream:
  static int64_t map_processed_to_original_time(int64_t processed_time, const std::vector<vad_time_mapping> & mapping_table) {
      if (mapping_table.empty()) {
          return processed_time;
-@@ -9358,7 +9491,9 @@
+@@ -9358,7 +9532,9 @@
      (void) level;
      (void) user_data;
  #ifndef WHISPER_DEBUG
