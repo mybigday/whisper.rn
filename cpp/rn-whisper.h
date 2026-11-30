@@ -51,9 +51,11 @@ struct cpu_params {
 // CPUs 6 and 7). Bits are OR-ed into boolmask. Returns false for invalid input.
 RNWHISPER_API bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREADS]);
 
+// The params of one whisper_full* call and what they borrow. A job belongs to
+// the thread that runs it and carries no abort state: to abort, the caller sets
+// params.abort_callback / encoder_begin_callback on a flag of its own.
 struct RNWHISPER_API job {
     int job_id;
-    bool aborted = false;
     whisper_full_params params;
     int n_processors = 1;
 
@@ -63,8 +65,6 @@ struct RNWHISPER_API job {
     std::function<void()> restore_affinity;
 
     ~job();
-    bool is_aborted();
-    void abort();
 };
 
 // Installs ggml's abort handler. The JSI glue is compiled into the host app and
@@ -74,14 +74,12 @@ struct RNWHISPER_API job {
 // goes through this rnwhisper-namespaced wrapper instead of calling ggml directly.
 RNWHISPER_API ggml_abort_callback_t set_ggml_abort_callback(ggml_abort_callback_t callback);
 
-RNWHISPER_API void job_abort_all();
 // With a cpu mask, the job gets a ggml threadpool of params.n_threads threads
 // placed on that mask (not on Apple platforms, where ggml has no affinity). Call job_new and job_remove on the thread that runs
 // whisper_full*: ggml pins the creating thread too, and the job restores its
 // affinity when removed.
 RNWHISPER_API job* job_new(int job_id, struct whisper_full_params params, const cpu_params * cpu = nullptr);
-RNWHISPER_API void job_remove(int job_id);
-RNWHISPER_API job* job_get(int job_id);
+RNWHISPER_API void job_remove(job * job);
 
 } // namespace rnwhisper
 

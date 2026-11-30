@@ -11,6 +11,23 @@ language detection it happened to hold the detection's <|startoftranscript|>
 logits, otherwise near 0). Request the logits at the <|startoftranscript|>
 position, as OpenAI's whisper reads them, and read that row.
 
+DTW token timestamps: WHISPER_ASSERTs (abort() in release builds too) were
+reachable through the public API.
+- median_filter asserted on a window with no more audio tokens than the filter
+  is wide (7), e.g. a 120-160 ms clip. Backport of upstream a46fadb (#4096),
+  which narrows the filter; drop this hunk once the pin is past it.
+- With that, a window of one audio token (audio_ctx = 1, or a window closed by
+  <|0.02|>) still aborted: ggml_n_dims() does not count trailing dimensions of
+  size 1, so the "== 3" / "== 2" checks of median_filter and dtw_and_backtrace
+  failed. Not fixed upstream; they are "<=" here.
+Placing the timestamps also read one segment past the window's last one when
+its last token is a text token (single_segment with max_tokens cutting the
+decoding short): the loop now stops there.
+- The call site sized the alignment from the window advance alone (up to 30 s
+  when the window has no closing timestamp, e.g. single_segment) and tripped
+  n_frames <= n_audio_ctx * 2 with a reduced audio_ctx. Clamp n_frames to the
+  2 * audio_ctx frames the encoder saw.
+
 Honour whisper_context_params.use_coreml (see whisper.h.patch) when loading the
 Core ML encoder, and fix a %ld/size_t format mismatch that warns on Apple targets.
 
@@ -163,11 +180,10 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
  
                  struct ggml_tensor * K =
                      ggml_view_3d(ctx0, kv_pad.k,
-@@ -2332,6 +2347,14 @@
-     };
+@@ -2333,6 +2348,14 @@
  
      struct ggml_context * ctx0 = ggml_init(params);
-+
+ 
 +    // flash-attn: cross K/V are written with SET_ROWS (row i <- encoder position i)
 +    struct ggml_tensor * cross_idxs = nullptr;
 +    if (wctx.params.flash_attn) {
@@ -175,9 +191,10 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
 +        ggml_set_name(cross_idxs, "cross_idxs");
 +        ggml_set_input(cross_idxs);
 +    }
- 
++
      ggml_cgraph * gf = ggml_new_graph(ctx0);
  
+     struct ggml_tensor * cur = ggml_view_tensor(ctx0, wstate.embd_enc);
 @@ -2362,10 +2385,12 @@
          struct ggml_tensor * v;
  
@@ -209,17 +226,18 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
      }
  
      //ggml_graph_print(gf);
-@@ -2408,6 +2438,21 @@
+@@ -2407,7 +2437,22 @@
+     ggml_abort_callback   abort_callback,
                     void * abort_callback_data) {
      const int64_t t_start_us = ggml_time_us();
- 
++
 +    // The flash-attn encoder and cross-attention read GGML_PAD(n_ctx, 256) rows of kv_pad / kv_cross
 +    // without a mask, but only the first n_ctx rows are written. When the audio context changes
 +    // between encodes, rows left over from the previous one would leak into the attention, so
 +    // restore the zero padding of a fresh state.
 +    {
 +        const int n_ctx = wstate.exp_n_audio_ctx > 0 ? wstate.exp_n_audio_ctx : wctx.model.hparams.n_audio_ctx;
-+
+ 
 +        if (wctx.params.flash_attn && wstate.last_n_audio_ctx != 0 && wstate.last_n_audio_ctx != n_ctx) {
 +            ggml_backend_buffer_clear(wstate.kv_pad.buffer, 0);
 +            ggml_backend_buffer_clear(wstate.kv_cross.buffer, 0);
@@ -339,21 +357,21 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
 -        WHISPER_LOG_INFO("%s: alignment heads masks size = %ld B\n", __func__, memory_size);
 +        WHISPER_LOG_INFO("%s: alignment heads masks size = %zu B\n", __func__, memory_size);
      }
-+
  
++
  #ifdef WHISPER_USE_COREML
 +    if (ctx->params.use_coreml) {
      const auto path_coreml = whisper_get_coreml_path_encoder(ctx->path_model);
  
      WHISPER_LOG_INFO("%s: loading Core ML model from '%s'\n", __func__, path_coreml.c_str());
-@@ -3532,6 +3619,7 @@
- #endif
+@@ -3533,6 +3620,7 @@
      } else {
          WHISPER_LOG_INFO("%s: Core ML model loaded\n", __func__);
-+    }
      }
++    }
  #endif
  
+ #ifdef WHISPER_USE_VITISAI
 @@ -3713,6 +3801,7 @@
  struct whisper_context_params whisper_context_default_params() {
      struct whisper_context_params result = {
@@ -427,7 +445,7 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
      };
  
      switch (strategy) {
-@@ -6969,6 +7065,40 @@
+@@ -6969,17 +7065,54 @@
      whisper_vad_free_segments(vad_segments);
      return true;
  }
@@ -458,17 +476,17 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
 +            }
 +        }
 +    }
-+
+ 
 +    ~whisper_threadpool_scope() {
 +        for (auto & entry : attached) {
 +            entry.second(entry.first, nullptr);
 +        }
 +    }
 +};
- 
++
  int whisper_full_with_state(
          struct whisper_context * ctx,
-@@ -6976,10 +7106,13 @@
+           struct whisper_state * state,
      struct whisper_full_params   params,
                     const float * samples,
                             int   n_samples) {
@@ -523,19 +541,19 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
      // these tokens determine the task that will be performed
      std::vector<whisper_token> prompt_init = { whisper_token_sot(ctx), };
  
-@@ -7338,6 +7486,12 @@
+@@ -7337,6 +7485,12 @@
+                 whisper_kv_cache_clear(state->kv_self);
  
                  whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
- 
++
 +                // The no-speech probability is read at the <|startoftranscript|> position (as in
 +                // OpenAI's whisper), so request its logits too: otherwise only the last position
 +                // is written and the row read below holds stale logits (e.g. from language detection).
 +                const int i_sot = (int) (prompt.size() - prompt_init.size());
 +                state->batch.logits[i_sot] = 1;
-+
+ 
                  if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
                      WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
-                     return -8;
 @@ -7346,12 +7500,16 @@
                  // Calculate no_speech probability after first decode.
                  // This has to be done before any logit filtering. Hence we cannot use the probs from the whisper_process_logits.
@@ -555,8 +573,15 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
                      state->no_speech_prob = probs[whisper_token_nosp(ctx)];
                  }
  
-@@ -7911,10 +8069,9 @@
-                     const int n_frames = std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek);
+@@ -7908,13 +8066,15 @@
+             {
+                 const int n_segments = state->result_all.size() - n_segments_before;
+                 if (ctx->params.dtw_token_timestamps && n_segments) {
+-                    const int n_frames = std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek);
++                    // whisper.rn: with a reduced audio_ctx the encoder saw only the first
++                    // 2*audio_ctx frames of the window, there is nothing to align beyond them
++                    const int n_frames_enc = 2 * (state->exp_n_audio_ctx > 0 ? state->exp_n_audio_ctx : whisper_n_audio_ctx(ctx));
++                    const int n_frames = std::min(std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek), n_frames_enc);
                      whisper_exp_compute_token_level_timestamps_dtw(
                              ctx, state, params, result_all.size() - n_segments, n_segments, seek, n_frames, 7, params.n_threads);
 +                    // whisper.rn: the callback takes the number of new segments, once per window
@@ -568,7 +593,7 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
                      }
                  }
              }
-@@ -8021,6 +8178,9 @@
+@@ -8021,6 +8181,9 @@
          params_cur.progress_callback = nullptr;
          params_cur.progress_callback_user_data = nullptr;
  
@@ -578,7 +603,7 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
          workers[i] = std::thread(whisper_full_with_state, ctx, states[i], std::move(params_cur), samples + start_samples, n_samples_cur);
      }
  
-@@ -8052,6 +8212,12 @@
+@@ -8052,6 +8215,12 @@
              // correct the segment timestamp taking into account the offset
              result.t0 += chunk_offset_t;
              result.t1 += chunk_offset_t;
@@ -591,7 +616,7 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
  
              // make sure that segments are not overlapping
              if (!ctx->state->result_all.empty()) {
-@@ -8117,6 +8283,14 @@
+@@ -8117,6 +8286,14 @@
      return ctx->state->lang_id;
  }
  
@@ -606,7 +631,58 @@ calling thread's chunk only, because one pool cannot run two graphs at once.
  static int64_t map_processed_to_original_time(int64_t processed_time, const std::vector<vad_time_mapping> & mapping_table) {
      if (mapping_table.empty()) {
          return processed_time;
-@@ -9358,7 +9532,9 @@
+@@ -9039,7 +9216,8 @@
+ // based on
+ // https://github.com/openai/whisper/blob/main/whisper/timing.py#L83
+ static ggml_tensor * dtw_and_backtrace(ggml_context * ctx, ggml_tensor * x) {
+-    WHISPER_ASSERT(ggml_n_dims(x) == 2);
++    // whisper.rn: <= 2, ggml_n_dims() does not count trailing dimensions of 1 (a single audio token)
++    WHISPER_ASSERT(ggml_n_dims(x) <= 2);
+ 
+     int64_t N = x->ne[0];
+     int64_t M = x->ne[1];
+@@ -9133,9 +9311,18 @@
+         return;
+     }
+     int filter_width = ((median_filter_user_data *) userdata)->filter_width;
+-    WHISPER_ASSERT(filter_width < a->ne[2]);
++    // A window that advanced only a few frames has fewer audio tokens than
++    // the filter is wide: narrow the filter instead of aborting (1: none).
++    if (filter_width >= a->ne[2]) {
++        filter_width = (a->ne[2] % 2) ? (int) a->ne[2] - 2 : (int) a->ne[2] - 1;
++        if (filter_width < 1) {
++            filter_width = 1;
++        }
++    }
++    WHISPER_ASSERT(filter_width < a->ne[2] || filter_width == 1);
+     WHISPER_ASSERT(filter_width % 2);
+-    WHISPER_ASSERT(ggml_n_dims(a) == 3);
++    // whisper.rn: <= 3, ggml_n_dims() does not count trailing dimensions of 1 (a single audio token)
++    WHISPER_ASSERT(ggml_n_dims(a) <= 3);
+     WHISPER_ASSERT(a->type == GGML_TYPE_F32);
+ 
+     std::vector<float> filter;
+@@ -9287,6 +9474,7 @@
+     // Place timestamps on segments
+     int32_t last_v = 0;
+     auto seg_i = state->result_all.begin() + i_segment;
++    const auto seg_end = seg_i + n_segments;
+     auto tok_i = seg_i->tokens.begin();
+     for (int i = 0; i < alignment->ne[1]; ++i) {
+         int32_t v = whisper_get_i32_nd(alignment, 0, i, 0, 0);
+@@ -9308,6 +9496,11 @@
+             ++tok_i;
+             if (tok_i == seg_i->tokens.end()) {
+                 ++seg_i;
++                // whisper.rn: that was the window's last token (a text token when
++                // max_tokens cut the decoding short), there is no segment to move to
++                if (seg_i == seg_end) {
++                    break;
++                }
+                 tok_i = seg_i->tokens.begin();
+             }
+         }
+@@ -9358,7 +9551,9 @@
      (void) level;
      (void) user_data;
  #ifndef WHISPER_DEBUG

@@ -2,10 +2,8 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <mutex>
 #include <string>
 #include <vector>
-#include <unordered_map>
 #include "rn-whisper.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -104,14 +102,6 @@ std::string bench(struct whisper_context * ctx, int n_threads) {
         std::to_string(timings->prompt_ms) + "]";
 }
 
-bool job::is_aborted() {
-    return aborted;
-}
-
-void job::abort() {
-    aborted = true;
-}
-
 job::~job() {
     RNWHISPER_LOG_INFO("rnwhisper::job::%s: job_id: %d\n", __func__, job_id);
     if (threadpool != nullptr) {
@@ -204,18 +194,8 @@ bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREAD
 #endif
 }
 
-std::unordered_map<int, job*> job_map;
-std::mutex job_map_mutex;
-
 ggml_abort_callback_t set_ggml_abort_callback(ggml_abort_callback_t callback) {
     return ggml_set_abort_callback(callback);
-}
-
-void job_abort_all() {
-    std::lock_guard<std::mutex> lock(job_map_mutex);
-    for (auto it = job_map.begin(); it != job_map.end(); ++it) {
-        it->second->abort();
-    }
 }
 
 job* job_new(int job_id, struct whisper_full_params params, const cpu_params * cpu) {
@@ -243,37 +223,12 @@ job* job_new(int job_id, struct whisper_full_params params, const cpu_params * c
     (void) cpu;
 #endif
     ctx->params.threadpool = ctx->threadpool;
-    ctx->params.encoder_begin_callback = [](struct whisper_context * /*ctx*/, struct whisper_state * /*state*/, void * user_data) {
-        job *j = (job*)user_data;
-        return !j->is_aborted();
-    };
-    ctx->params.abort_callback = [](void * user_data) {
-        job *j = (job*)user_data;
-        return j->is_aborted();
-    };
-    ctx->params.encoder_begin_callback_user_data = ctx;
-    ctx->params.abort_callback_user_data = ctx;
-
-    std::lock_guard<std::mutex> lock(job_map_mutex);
-    job_map[job_id] = ctx;
 
     return ctx;
 }
 
-job* job_get(int job_id) {
-    std::lock_guard<std::mutex> lock(job_map_mutex);
-    if (job_map.find(job_id) != job_map.end()) {
-        return job_map[job_id];
-    }
-    return nullptr;
-}
-
-void job_remove(int job_id) {
-    std::lock_guard<std::mutex> lock(job_map_mutex);
-    if (job_map.find(job_id) != job_map.end()) {
-        delete job_map[job_id];
-    }
-    job_map.erase(job_id);
+void job_remove(job * job) {
+    delete job;
 }
 
 }
