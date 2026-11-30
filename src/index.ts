@@ -17,6 +17,7 @@ import type {
   VadSegment,
 } from './NativeRNWhisper'
 import { version } from './version.json'
+import { toPcm16ArrayBuffer } from './utils/pcm'
 
 type NativeConstants = {
   useCoreML?: boolean
@@ -346,10 +347,12 @@ export class WhisperContext {
   }
 
   /**
-   * Transcribe audio data (base64 encoded float32 PCM data or ArrayBuffer)
+   * Transcribe raw audio data (mono, 16 kHz): signed 16-bit PCM as a base64
+   * string, an `ArrayBuffer` / `Uint8Array` of its bytes or an `Int16Array` of
+   * samples, or a `Float32Array` of samples in -1..1
    */
   transcribeData(
-    data: string | ArrayBuffer,
+    data: string | ArrayBuffer | Uint8Array | Int16Array | Float32Array,
     options: TranscribeFileOptions = {},
   ): {
     stop: () => Promise<void>
@@ -364,8 +367,9 @@ export class WhisperContext {
           onProgress(progress)
         }
       : undefined
-    const audioData =
-      data instanceof ArrayBuffer ? data : decodeBase64ToArrayBuffer(data)
+    const audioData = toPcm16ArrayBuffer(
+      typeof data === 'string' ? decodeBase64ToArrayBuffer(data) : data,
+    )
 
     const task = this.runTranscription(
       (jobId) =>
@@ -795,7 +799,7 @@ export class WhisperVadContext {
   }
 
   /**
-   * Detect speech segments in raw audio data (base64 encoded float32 PCM data or ArrayBuffer)
+   * Detect speech segments in raw audio data (base64 encoded signed 16-bit PCM data or ArrayBuffer)
    */
   async detectSpeechData(
     audioData: string | ArrayBuffer,

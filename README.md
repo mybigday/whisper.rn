@@ -115,6 +115,15 @@ const { segments } = await promise
 segments[0].tokens.forEach(({ text, p, tDtw }) => console.log(text, p, tDtw / 100))
 ```
 
+### Raw PCM input
+
+`whisperContext.transcribeData()` takes mono 16 kHz audio as signed 16-bit little-endian PCM (a base64 string, an `ArrayBuffer` or `Uint8Array` of the bytes, or an `Int16Array` of samples) or as a `Float32Array` of samples in -1..1, which is converted to 16-bit PCM (values outside the range saturate).
+
+```js
+const { promise } = whisperContext.transcribeData(float32Samples, options)
+const { result } = await promise
+```
+
 ## NVIDIA Parakeet TDT
 
 `ParakeetContext` runs NVIDIA's Parakeet TDT 0.6B v3 model through the Parakeet API included in whisper.cpp. The v3 model supports English plus 24 other European languages.
