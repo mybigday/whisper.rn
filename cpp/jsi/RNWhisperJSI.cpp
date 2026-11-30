@@ -359,9 +359,11 @@ struct WhisperContextHolder : public ContextLifecycle {
         activeJobId = -1;
     }
 
-    void abortActiveJob() {
+    // jobId >= 0: only that job, so a late stop() of a finished job cannot
+    // abort the next one
+    void abortActiveJob(int jobId = -1) {
         std::lock_guard<std::mutex> lock(operationMutex);
-        if (activeJobId < 0) {
+        if (activeJobId < 0 || (jobId >= 0 && activeJobId != jobId)) {
             return;
         }
         if (auto *job = rnwhisper::job_get(activeJobId)) {
@@ -889,6 +891,7 @@ struct TranscribeConfig {
     bool tdrzEnable = false;
     // audioCtx: 'auto' — resolved against the input length once it is known.
     bool audioCtxAuto = false;
+    rnwhisper::cpu_params cpu;
     JsiFunctionPtr onProgress;
     JsiFunctionPtr onNewSegments;
 
@@ -980,6 +983,19 @@ TranscribeConfig createTranscribeConfig(
     config.params.greedy.best_of =
         getIntProperty(runtime, options, "bestOf", config.params.greedy.best_of);
     config.nProcessors = std::max(1, getIntProperty(runtime, options, "nProcessors", 1));
+
+    // Same option names and mask syntax as llama.rn. Only parsed here: the
+    // threadpool is created by job_new on the job thread, which ggml pins too.
+    std::string cpuMask = getStringProperty(runtime, options, "cpu_mask");
+    if (!cpuMask.empty() && !rnwhisper::parse_cpu_mask(cpuMask, config.cpu.mask)) {
+        throw jsi::JSError(runtime, "Invalid cpu_mask: " + cpuMask);
+    }
+    config.cpu.strict = getBoolProperty(runtime, options, "cpu_strict", false);
+    if (config.cpu.has_mask() && config.nProcessors > 1) {
+        // Only the calling thread's chunk could use the pool; the other
+        // processors' threads would inherit its pinning instead.
+        throw jsi::JSError(runtime, "cpu_mask is not supported with nProcessors > 1");
+    }
     config.jobId = getIntProperty(
         runtime,
         options,
@@ -996,7 +1012,20 @@ TranscribeConfig createTranscribeConfig(
     config.language = getStringProperty(runtime, options, "language");
 
     config.params.no_context = true;
-    config.params.single_segment = false;
+    config.params.single_segment =
+        getBoolProperty(runtime, options, "singleSegment", false);
+    config.params.max_tokens =
+        std::max(0, getIntProperty(runtime, options, "maxTokens", config.params.max_tokens));
+    config.params.no_speech_thold = getFloatProperty(
+        runtime, options, "noSpeechThold", config.params.no_speech_thold);
+    config.params.logprob_thold = getFloatProperty(
+        runtime, options, "logprobThold", config.params.logprob_thold);
+    config.params.entropy_thold = getFloatProperty(
+        runtime, options, "entropyThold", config.params.entropy_thold);
+    config.params.suppress_blank = getBoolProperty(
+        runtime, options, "suppressBlank", config.params.suppress_blank);
+    config.params.suppress_nst = getBoolProperty(
+        runtime, options, "suppressNst", config.params.suppress_nst);
 
     if (options.hasProperty(runtime, "onProgress")) {
         config.onProgress = makeJsiFunction(
@@ -2153,7 +2182,7 @@ void installJSIBindings(
                     }
 
                     config.resolveAudioCtx(holder->context, static_cast<int64_t>(audio.size()));
-                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params);
+                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params, &config.cpu);
                     if (job == nullptr) {
                         throw JsiError("Failed to create transcription job");
                     }
@@ -2271,7 +2300,7 @@ void installJSIBindings(
                     }
 
                     config.resolveAudioCtx(holder->context, static_cast<int64_t>(audio.size()));
-                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params);
+                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params, &config.cpu);
                     if (job == nullptr) {
                         throw JsiError("Failed to create transcription job");
                     }
@@ -2320,7 +2349,7 @@ void installJSIBindings(
             return createPromiseTask(runtime, callInvoker, [contextId, jobId]() -> PromiseResultGenerator {
                 auto holder = g_whisperContexts.get(contextId);
                 if (holder) {
-                    holder->abortActiveJob();
+                    holder->abortActiveJob(jobId);
                 }
                 if (jobId >= 0) {
                     if (auto *job = rnwhisper::job_get(jobId)) {

@@ -11,6 +11,16 @@ export type TranscribeOptions = {
   maxThreads?: number
   /** Number of processors to use for parallel processing with whisper_full_parallel (Default: 1 to use whisper_full) */
   nProcessors?: number
+  /**
+   * CPU affinity mask for the compute threads, as in llama.rn's cpu_mask: hex with an
+   * optional 0x prefix, bit N = CPU N (e.g. '0xfc' for CPUs 2-7, '0xC0' for CPUs 6 and 7).
+   * The job then runs on a ggml threadpool of maxThreads threads
+   * placed on these CPUs. Android only: ignored on iOS, which has no thread affinity.
+   * Not supported with nProcessors > 1. An invalid mask rejects the call.
+   */
+  cpu_mask?: string
+  /** Strict CPU placement: one compute thread per CPU of cpu_mask, in order (Default: false). Requires cpu_mask. */
+  cpu_strict?: boolean
   /** Maximum number of text context tokens to store */
   maxContext?: number
   /** Maximum segment length in characters */
@@ -47,6 +57,26 @@ export type TranscribeOptions = {
   beamSize?: number
   /** Number of best candidates to keep */
   bestOf?: number
+  /** Maximum number of text tokens per segment, 0 for no limit (Default: 0). A cap proportional to the audio length stops repetition loops early. */
+  maxTokens?: number
+  /** No timestamp-based splits: one segment per 30-second decoding window, so longer audio still gives several (Default: false) */
+  singleSegment?: boolean
+  /**
+   * A segment whose no-speech probability is above this, and whose average log
+   * probability is below `logprobThold`, is treated as silence and skipped (Default: 0.6)
+   */
+  noSpeechThold?: number
+  /** Retry with a higher temperature when the average log probability is below this (Default: -1) */
+  logprobThold?: number
+  /**
+   * Retry with a higher temperature when a result longer than 32 tokens has a token
+   * entropy below this, i.e. it repeats itself; higher catches more repetition, 0 turns the check off (Default: 2.4)
+   */
+  entropyThold?: number
+  /** Suppress blank outputs at the beginning of sampling (Default: true) */
+  suppressBlank?: boolean
+  /** Suppress non-speech tokens such as [MUSIC] or ♪ (Default: false) */
+  suppressNst?: boolean
   /** Initial Prompt */
   prompt?: string
 }
