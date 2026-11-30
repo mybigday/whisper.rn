@@ -131,6 +131,14 @@ const createContextId = (): number => {
   return contextId
 }
 
+// Never repeated: stop() aborts the running job only when it has this id, so a
+// stop() that arrives after its job finished must not match a later job
+let lastJobId = 0
+const createJobId = (): number => {
+  lastJobId = (lastJobId % 0x7fffffff) + 1
+  return lastJobId
+}
+
 const coreMLModelAssetPaths = [
   'analytics/coremldata.bin',
   'weights/weight.bin',
@@ -273,7 +281,7 @@ export class WhisperContext {
     run: (jobId: number) => Promise<TranscribeResult>,
   ): { stop: () => Promise<void>; promise: Promise<TranscribeResult> } {
     const { whisperAbortTranscribe } = getJsi()
-    const jobId = Math.floor(Math.random() * 10000)
+    const jobId = createJobId()
 
     return {
       stop: async () => {
@@ -533,7 +541,7 @@ export class ParakeetContext {
     run: (jobId: number) => Promise<TranscribeResult>,
   ): { stop: () => Promise<void>; promise: Promise<TranscribeResult> } {
     const { parakeetAbortTranscribe } = getJsi()
-    const jobId = Math.floor(Math.random() * 10000)
+    const jobId = createJobId()
 
     return {
       stop: () => parakeetAbortTranscribe(this.id, jobId),

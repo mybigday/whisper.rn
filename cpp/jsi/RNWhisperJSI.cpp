@@ -368,6 +368,7 @@ struct WhisperContextHolder : public ContextLifecycle {
         }
         busy = true;
         activeJobId = jobId;
+        abortRequested.store(false, std::memory_order_relaxed);
         return true;
     }
 
@@ -378,15 +379,21 @@ struct WhisperContextHolder : public ContextLifecycle {
     }
 
     // jobId >= 0: only that job, so a late stop() of a finished job cannot
-    // abort the next one
+    // abort the next one.
+    // The request is a flag the whisper callbacks poll, not a call on the job:
+    // the transcribe thread creates the job some time after the operation
+    // began and deletes it before the operation ends, so an abort could miss
+    // it or reach it freed.
     void abortActiveJob(int jobId = -1) {
         std::lock_guard<std::mutex> lock(operationMutex);
         if (activeJobId < 0 || (jobId >= 0 && activeJobId != jobId)) {
             return;
         }
-        if (auto *job = rnwhisper::job_get(activeJobId)) {
-            job->abort();
-        }
+        abortRequested.store(true, std::memory_order_relaxed);
+    }
+
+    bool isAborted() const {
+        return abortRequested.load(std::memory_order_relaxed);
     }
 
     int id = 0;
@@ -399,6 +406,7 @@ struct WhisperContextHolder : public ContextLifecycle {
     std::mutex operationMutex;
     bool busy = false;
     int activeJobId = -1;
+    std::atomic<bool> abortRequested{false};
 };
 
 // One vad_stream: stateful detection over live audio (the recurrent state stays
@@ -2035,6 +2043,51 @@ std::vector<float> requireAudioBufferArgument(
     return decodePcm16(arrayBuffer.data(runtime), arrayBuffer.size(runtime));
 }
 
+// Runs on the transcribe thread, inside the holder's exclusive operation.
+TranscribeResultData runWhisperTranscription(
+    const std::shared_ptr<WhisperContextHolder> &holder,
+    TranscribeConfig &config,
+    const std::vector<float> &audio) {
+    config.resolveAudioCtx(holder->context, static_cast<int64_t>(audio.size()));
+
+    config.params.encoder_begin_callback =
+        [](whisper_context *, whisper_state *, void *userData) {
+            auto *abortRequested = static_cast<std::atomic<bool> *>(userData);
+            return !abortRequested->load(std::memory_order_relaxed);
+        };
+    config.params.encoder_begin_callback_user_data = &holder->abortRequested;
+    config.params.abort_callback = [](void *userData) {
+        auto *abortRequested = static_cast<std::atomic<bool> *>(userData);
+        return abortRequested->load(std::memory_order_relaxed);
+    };
+    config.params.abort_callback_user_data = &holder->abortRequested;
+
+    // The job owns the cpu_mask threadpool: create and remove it on this thread
+    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params, &config.cpu);
+    if (job == nullptr) {
+        throw JsiError("Failed to create transcription job");
+    }
+    PromiseScopeGuard jobGuard([job]() { rnwhisper::job_remove(job); });
+
+    int code = whisper_full_parallel(
+        holder->context,
+        job->params,
+        audio.data(),
+        static_cast<int>(audio.size()),
+        config.nProcessors);
+    bool isAborted = holder->isAborted();
+
+    if (code != 0 && !isAborted) {
+        throw JsiError("Transcription failed", code);
+    }
+
+    return buildTranscribeResult(
+        holder->context,
+        config.tdrzEnable,
+        config.includeTokens,
+        isAborted);
+}
+
 TranscribeResultData runParakeetTranscription(
     const std::shared_ptr<ParakeetContextHolder> &holder,
     ParakeetTranscribeConfig config,
@@ -2361,30 +2414,7 @@ void installJSIBindings(
                         config.params.new_segment_callback_user_data = &segmentsState;
                     }
 
-                    config.resolveAudioCtx(holder->context, static_cast<int64_t>(audio.size()));
-                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params, &config.cpu);
-                    if (job == nullptr) {
-                        throw JsiError("Failed to create transcription job");
-                    }
-
-                    int code = whisper_full_parallel(
-                        holder->context,
-                        job->params,
-                        audio.data(),
-                        static_cast<int>(audio.size()),
-                        config.nProcessors);
-                    bool isAborted = job->is_aborted();
-                    rnwhisper::job_remove(config.jobId);
-
-                    if (code != 0 && !isAborted) {
-                        throw JsiError("Transcription failed", code);
-                    }
-
-                    auto result = buildTranscribeResult(
-                        holder->context,
-                        config.tdrzEnable,
-                        config.includeTokens,
-                        isAborted);
+                    auto result = runWhisperTranscription(holder, config, audio);
                     return [result](jsi::Runtime &rt) {
                         return createTranscribeResultValue(rt, result);
                     };
@@ -2486,30 +2516,7 @@ void installJSIBindings(
                         config.params.new_segment_callback_user_data = &segmentsState;
                     }
 
-                    config.resolveAudioCtx(holder->context, static_cast<int64_t>(audio.size()));
-                    rnwhisper::job *job = rnwhisper::job_new(config.jobId, config.params, &config.cpu);
-                    if (job == nullptr) {
-                        throw JsiError("Failed to create transcription job");
-                    }
-
-                    int code = whisper_full_parallel(
-                        holder->context,
-                        job->params,
-                        audio.data(),
-                        static_cast<int>(audio.size()),
-                        config.nProcessors);
-                    bool isAborted = job->is_aborted();
-                    rnwhisper::job_remove(config.jobId);
-
-                    if (code != 0 && !isAborted) {
-                        throw JsiError("Transcription failed", code);
-                    }
-
-                    auto result = buildTranscribeResult(
-                        holder->context,
-                        config.tdrzEnable,
-                        config.includeTokens,
-                        isAborted);
+                    auto result = runWhisperTranscription(holder, config, audio);
                     return [result](jsi::Runtime &rt) {
                         return createTranscribeResultValue(rt, result);
                     };
@@ -2525,7 +2532,7 @@ void installJSIBindings(
         runtime,
         jsi::PropNameID::forAscii(runtime, "whisperAbortTranscribe"),
         2,
-        [callInvoker](
+        [](
             jsi::Runtime &runtime,
             const jsi::Value &,
             const jsi::Value *arguments,
@@ -2534,20 +2541,13 @@ void installJSIBindings(
             int jobId = count > 1 && arguments[1].isNumber()
                 ? static_cast<int>(arguments[1].asNumber())
                 : -1;
-            return createPromiseTask(runtime, callInvoker, [contextId, jobId]() -> PromiseResultGenerator {
-                auto holder = g_whisperContexts.get(contextId);
-                if (holder) {
-                    holder->abortActiveJob(jobId);
-                }
-                if (jobId >= 0) {
-                    if (auto *job = rnwhisper::job_get(jobId)) {
-                        job->abort();
-                    }
-                }
-                return [](jsi::Runtime &) {
-                    return jsi::Value::undefined();
-                };
-            }, contextId);
+            // Only sets the holder's flag, so it runs here instead of queueing
+            // behind the thread pool's other tasks
+            auto holder = g_whisperContexts.get(contextId);
+            if (holder) {
+                holder->abortActiveJob(jobId);
+            }
+            return createResolvedPromise(runtime);
         });
 
     auto bench = jsi::Function::createFromHostFunction(

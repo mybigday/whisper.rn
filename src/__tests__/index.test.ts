@@ -49,6 +49,9 @@ const whisperMocks = {
   transcribeData: global.whisperTranscribeData as jest.MockedFunction<
     typeof global.whisperTranscribeData
   >,
+  abort: global.whisperAbortTranscribe as jest.MockedFunction<
+    typeof global.whisperAbortTranscribe
+  >,
 }
 
 beforeEach(() => {
@@ -146,6 +149,39 @@ test('passes cpu_mask and cpu_strict through to the native transcribe calls', as
   expect(defaultOptions).not.toHaveProperty('cpu_strict')
 
   await context.release()
+})
+
+test('gives every transcription its own job id and aborts by it', async () => {
+  // Math.random is constant in this file: the ids must not come from it
+  const whisper = await initWhisper({ filePath: 'test.bin' })
+  const parakeet = await initParakeet({ filePath: 'parakeet.bin' })
+  const audioData = new Int16Array(16).buffer
+
+  const first = whisper.transcribe('file:///audio/jfk.wav')
+  await first.promise
+  await whisper.transcribeData(audioData).promise
+  await parakeet.transcribe('file:///audio/jfk.wav').promise
+  await parakeet.transcribeData(audioData).promise
+
+  const ids = [
+    whisperMocks.transcribeFile.mock.calls.at(-1)![2].jobId,
+    whisperMocks.transcribeData.mock.calls.at(-1)![1].jobId,
+    parakeetMocks.transcribeFile.mock.calls.at(-1)![2].jobId,
+    parakeetMocks.transcribeData.mock.calls.at(-1)![1].jobId,
+  ]
+  expect(new Set(ids).size).toBe(ids.length)
+  // Positive: the native side takes a negative id as "whichever job is running"
+  ids.forEach((id) => {
+    expect(Number.isInteger(id)).toBe(true)
+    expect(id).toBeGreaterThan(0)
+  })
+
+  // A late stop() names its own job, not the one running by now
+  await first.stop()
+  expect(whisperMocks.abort).toHaveBeenCalledWith(whisper.id, ids[0])
+
+  await whisper.release()
+  await parakeet.release()
 })
 
 test('initializes and releases a Parakeet context', async () => {
