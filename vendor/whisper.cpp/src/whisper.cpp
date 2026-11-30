@@ -8066,7 +8066,10 @@ int whisper_full_with_state(
             {
                 const int n_segments = state->result_all.size() - n_segments_before;
                 if (ctx->params.dtw_token_timestamps && n_segments) {
-                    const int n_frames = std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek);
+                    // whisper.rn: with a reduced audio_ctx the encoder saw only the first
+                    // 2*audio_ctx frames of the window, there is nothing to align beyond them
+                    const int n_frames_enc = 2 * (state->exp_n_audio_ctx > 0 ? state->exp_n_audio_ctx : whisper_n_audio_ctx(ctx));
+                    const int n_frames = std::min(std::min(std::min(WHISPER_CHUNK_SIZE * 100, seek_delta), seek_end - seek), n_frames_enc);
                     whisper_exp_compute_token_level_timestamps_dtw(
                             ctx, state, params, result_all.size() - n_segments, n_segments, seek, n_frames, 7, params.n_threads);
                     // whisper.rn: the callback takes the number of new segments, once per window
@@ -9213,7 +9216,8 @@ static std::vector<uint32_t> get_alignment_heads_by_layer(const whisper_context_
 // based on
 // https://github.com/openai/whisper/blob/main/whisper/timing.py#L83
 static ggml_tensor * dtw_and_backtrace(ggml_context * ctx, ggml_tensor * x) {
-    WHISPER_ASSERT(ggml_n_dims(x) == 2);
+    // whisper.rn: <= 2, ggml_n_dims() does not count trailing dimensions of 1 (a single audio token)
+    WHISPER_ASSERT(ggml_n_dims(x) <= 2);
 
     int64_t N = x->ne[0];
     int64_t M = x->ne[1];
@@ -9307,9 +9311,18 @@ static void median_filter(struct ggml_tensor * dst , const struct ggml_tensor * 
         return;
     }
     int filter_width = ((median_filter_user_data *) userdata)->filter_width;
-    WHISPER_ASSERT(filter_width < a->ne[2]);
+    // A window that advanced only a few frames has fewer audio tokens than
+    // the filter is wide: narrow the filter instead of aborting (1: none).
+    if (filter_width >= a->ne[2]) {
+        filter_width = (a->ne[2] % 2) ? (int) a->ne[2] - 2 : (int) a->ne[2] - 1;
+        if (filter_width < 1) {
+            filter_width = 1;
+        }
+    }
+    WHISPER_ASSERT(filter_width < a->ne[2] || filter_width == 1);
     WHISPER_ASSERT(filter_width % 2);
-    WHISPER_ASSERT(ggml_n_dims(a) == 3);
+    // whisper.rn: <= 3, ggml_n_dims() does not count trailing dimensions of 1 (a single audio token)
+    WHISPER_ASSERT(ggml_n_dims(a) <= 3);
     WHISPER_ASSERT(a->type == GGML_TYPE_F32);
 
     std::vector<float> filter;
@@ -9461,6 +9474,7 @@ static void whisper_exp_compute_token_level_timestamps_dtw(
     // Place timestamps on segments
     int32_t last_v = 0;
     auto seg_i = state->result_all.begin() + i_segment;
+    const auto seg_end = seg_i + n_segments;
     auto tok_i = seg_i->tokens.begin();
     for (int i = 0; i < alignment->ne[1]; ++i) {
         int32_t v = whisper_get_i32_nd(alignment, 0, i, 0, 0);
@@ -9482,6 +9496,11 @@ static void whisper_exp_compute_token_level_timestamps_dtw(
             ++tok_i;
             if (tok_i == seg_i->tokens.end()) {
                 ++seg_i;
+                // whisper.rn: that was the window's last token (a text token when
+                // max_tokens cut the decoding short), there is no segment to move to
+                if (seg_i == seg_end) {
+                    break;
+                }
                 tok_i = seg_i->tokens.begin();
             }
         }
