@@ -389,6 +389,187 @@ describe('RealtimeTranscriber', () => {
       await t.release()
     })
 
+    // An audio stream that keeps its callbacks, so a second session gets audio too
+    const createPersistentStream = () => {
+      let onData: (data: any) => void = () => {}
+      const stream = {
+        initialize: async () => undefined,
+        start: async () => undefined,
+        stop: async () => undefined,
+        release: async () => undefined,
+        isRecording: () => true,
+        onData: (callback: (data: any) => void) => {
+          onData = callback
+        },
+        onError: () => undefined,
+        onStatusChange: () => undefined,
+      }
+      const push = (data: Uint8Array) => onData({ data, sampleRate: SR, channels: 1, timestamp: 0 })
+      return { stream, push }
+    }
+
+    it('starts the positions of a segmenter without positions over with each session', async () => {
+      const { stream, push } = createPersistentStream()
+      const { segmenter, handlers } = createManualSegmenter()
+      const onTranscribe = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, vadContext: segmenter, audioStream: stream },
+        { realtimeProcessingPauseMs: 1e9 },
+        { onTranscribe },
+      )
+      const session = async () => {
+        onTranscribe.mockClear()
+        await t.start()
+        const data = bytesOf(makeAudio([[1000, true]]))
+        push(data)
+        await settle()
+        handlers.start(0.9, data)
+        handlers.end(0.9)
+        await settle()
+        await t.stop()
+        return finalsOf(onTranscribe).map((e) => [e.startSample, e.endSample])
+      }
+      expect(await session()).toEqual([[0, SR]])
+      expect(await session()).toEqual([[0, SR]])
+      await t.release()
+    })
+
+    it('keeps an onBeginVad answer of an earlier session out of the next one', async () => {
+      const { stream, push } = createPersistentStream()
+      const { segmenter } = createManualSegmenter()
+      const answers: Array<(go: boolean) => void> = []
+      const onBeginVad = jest.fn(() => new Promise<boolean>((resolve) => {
+        answers.push(resolve)
+      }))
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, vadContext: segmenter, audioStream: stream },
+        {},
+        { onBeginVad },
+      )
+      const chunk = (first: number) => new Uint8Array([first, 0, 0, 0])
+      await t.start()
+      push(chunk(1))
+      await t.stop()
+      await t.start()
+      push(chunk(2))
+      // The new session does not wait for the answer the old one never got
+      answers[1]!(true)
+      await settle()
+      expect(segmenter.processAudio.mock.calls.map(([data]: [Uint8Array]) => data[0])).toEqual([2])
+      answers[0]!(true)
+      await settle()
+      expect(segmenter.processAudio).toHaveBeenCalledTimes(1)
+      await t.release()
+    })
+
+    it('does not report a failed onBeginVad answer of an earlier session', async () => {
+      const { stream, push } = createPersistentStream()
+      const { segmenter } = createManualSegmenter()
+      let fail: (error: Error) => void = () => {}
+      const onBeginVad = jest.fn(() => new Promise<boolean>((_resolve, reject) => {
+        fail = reject
+      }))
+      const onError = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, vadContext: segmenter, audioStream: stream },
+        {},
+        { onBeginVad, onError },
+      )
+      await t.start()
+      push(new Uint8Array(4))
+      const failFirst = fail
+      await t.stop()
+      await t.start()
+      failFirst(new Error('cancelled'))
+      await settle()
+      expect(onError).not.toHaveBeenCalled()
+      // A failure in the running session is still reported
+      push(new Uint8Array(4))
+      fail(new Error('broken'))
+      await settle()
+      expect(onError).toHaveBeenCalledWith(expect.stringContaining('broken'))
+      await t.release()
+    })
+
+    it('bounds the slices of a segmenter without positions by an updated maxSpeechDurationS', async () => {
+      const { segmenter, handlers } = createManualSegmenter()
+      const onTranscribe = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, vadContext: segmenter, audioStream: createStream() },
+        { realtimeProcessingPauseMs: 1e9 },
+        { onTranscribe },
+      )
+      await t.start()
+      t.updateVadOptions({ maxSpeechDurationS: 1 })
+      handlers.start(0.9, bytesOf(makeAudio([[500, true]])))
+      for (let i = 0; i < 5; i += 1) handlers.continue(0.9, bytesOf(makeAudio([[250, true]])))
+      handlers.end(0.9)
+      await settle()
+      expect(finalsOf(onTranscribe).map((e) => e.endSample! - e.startSample!)).toEqual([SR, 0.75 * SR])
+      await t.release()
+    })
+
+    it('reconciles the words at an in-speech split of a segmenter that gives no audio past it', async () => {
+      const { segmenter, handlers } = createManualSegmenter()
+      const onTranscribe = jest.fn()
+      // Hears w0-w3 in the first slice; the second starts with the overlap audio
+      // and hears w3 again, timed after the split
+      const { context, calls } = createWhisper((_call, index) => {
+        const words = index === 0 ? [[' w0', 0], [' w1', 25], [' w2', 50], [' w3', 95]] : [[' w3', 41], [' w4', 60]]
+        const tokens = words.map(([text, t0], id) => ({ id, text, p: 0.9, plog: -0.1, t0, t1: -1, tDtw: -1 }))
+        const text = tokens.map((tk) => tk.text).join('')
+        return { result: text, segments: [{ text, t0: 0, t1: 0, tokens }] } as any
+      })
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, vadContext: segmenter, audioStream: createStream() },
+        { splitOverlapMs: 400, realtimeProcessingPauseMs: 1e9, initRealtimeAfterMs: 1e9 },
+        { onTranscribe },
+      )
+      await t.start()
+      handlers.start(0.9, bytesOf(makeAudio([[1000, true]])), { startSample: 0 })
+      handlers.end(0.9, { endSample: SR, reason: 'max_duration', inSpeech: true })
+      handlers.start(0.9, bytesOf(makeAudio([[500, true]])), { startSample: SR })
+      handlers.end(0.9, { endSample: 1.5 * SR, reason: 'pause' })
+      await settle()
+      // Both finals are decoded with token times, so the repeated word is found
+      expect(calls.map((c) => !!c.options.tokenTimestamps)).toEqual([true, true])
+      expect(finalsOf(onTranscribe).map((e) => e.data!.result)).toEqual(['w0 w1 w2 w3', 'w4'])
+      await t.release()
+    })
+
+    it('keeps onBeginVad chunks in order and drops what is still pending at stop()', async () => {
+      const { segmenter } = createManualSegmenter()
+      const stream = createStream()
+      const answers: Array<(go: boolean) => void> = []
+      const onBeginVad = jest.fn(() => new Promise<boolean>((resolve) => {
+        answers.push(resolve)
+      }))
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, vadContext: segmenter, audioStream: stream },
+        {},
+        { onBeginVad },
+      )
+      await t.start()
+      const chunk = (first: number) => new Uint8Array([first, 0, 0, 0])
+      for (let i = 1; i <= 4; i += 1) stream.simulateDataChunk(chunk(i))
+      // Answered out of order, one filtered out: 1 and 3 go on as received
+      answers[2]!(true)
+      answers[1]!(false)
+      await settle()
+      expect(segmenter.processAudio).not.toHaveBeenCalled()
+      answers[0]!(true)
+      await settle()
+      expect(segmenter.processAudio.mock.calls.map(([data]: [Uint8Array]) => data[0])).toEqual([1, 3])
+
+      // Still pending when the session stops: never reaches the released VAD
+      const stopped = t.release()
+      await settle()
+      answers[3]!(true)
+      await stopped
+      await settle()
+      expect(segmenter.processAudio).toHaveBeenCalledTimes(2)
+    })
+
     it('follows a segmenter without positions, bounding slices by maxSpeechDurationS', async () => {
       const { segmenter, handlers } = createManualSegmenter()
       const onTranscribe = jest.fn()
@@ -539,7 +720,7 @@ describe('RealtimeTranscriber', () => {
       await t.release()
     })
 
-    it('runs a final before a waiting draft and aborts a running draft for it', async () => {
+    it('drops a waiting draft and aborts the running one for a final', async () => {
       const stream = createStream()
       const onTranscribe = jest.fn()
       const stops: jest.Mock[] = []
@@ -560,16 +741,197 @@ describe('RealtimeTranscriber', () => {
       }
       const t = new RealtimeTranscriber(
         { whisperContext: context, audioStream: stream },
-        { realtimeProcessingPauseMs: 1e9, promptPreviousSlices: false },
+        { realtimeProcessingPauseMs: 100, initRealtimeAfterMs: 100, promptPreviousSlices: false },
+        { onTranscribe },
+      )
+      await t.start()
+      await feed(stream, makeAudio([[500, true]]))
+      // The first draft hangs, a newer one waits behind it
+      expect((t as any).transcriptionQueue.map((item: any) => item.isFinal)).toEqual([false])
+      await t.nextSlice()
+      await settle()
+      expect(stops[0]).toHaveBeenCalled()
+      // The waiting draft never ran: the hung draft, then the final
+      expect(context.transcribeData).toHaveBeenCalledTimes(2)
+      // The aborted draft reports nothing; the final does
+      expect(transcribeEvents(onTranscribe).map((e) => [e.isFinal, e.data?.result])).toEqual([[true, 'final']])
+      await t.release()
+    })
+
+    it('drops a draft whose slice was finalized while onBeginTranscribe was pending', async () => {
+      const stream = createStream()
+      const { context, calls } = createWhisper()
+      const onTranscribe = jest.fn()
+      let answerDraft: (go: boolean) => void = () => {}
+      const onBeginTranscribe = jest.fn(({ isFinal }: { isFinal: boolean }) =>
+        isFinal
+          ? Promise.resolve(true)
+          : new Promise<boolean>((resolve) => {
+            answerDraft = resolve
+          }))
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, audioStream: stream },
+        { realtimeProcessingPauseMs: 1e9 },
+        { onTranscribe, onBeginTranscribe },
+      )
+      await t.start()
+      await feed(stream, makeAudio([[500, true]]))
+      // The draft waits in the callback; its slice is finalized meanwhile
+      await t.nextSlice()
+      await settle()
+      expect(calls).toHaveLength(0)
+      answerDraft(true)
+      await settle()
+      // Only the final was transcribed
+      expect(calls).toHaveLength(1)
+      expect(transcribeEvents(onTranscribe).map((e) => e.isFinal)).toEqual([true])
+
+      // The same for a draft pending when the session stops, before its slice is cut
+      await feed(stream, makeAudio([[500, true]]))
+      let finishStop: () => void = () => {}
+      jest.spyOn(stream, 'stop').mockImplementationOnce(() => new Promise<void>((resolve) => {
+        finishStop = resolve
+      }))
+      const stopped = t.stop()
+      await settle()
+      answerDraft(true)
+      await settle()
+      expect(calls).toHaveLength(1)
+      finishStop()
+      await stopped
+      expect(transcribeEvents(onTranscribe).map((e) => e.isFinal)).toEqual([true, true])
+      await t.release()
+    })
+
+    it('aborts and forgets the drafts of a slice that ends up without audio', async () => {
+      const stops: jest.Mock[] = []
+      const context = {
+        // Every transcription hangs until it is stopped
+        transcribeData: jest.fn(() => {
+          let resolve: (r: TranscribeResult) => void = () => {}
+          const stop = jest.fn(async () => resolve({ isAborted: true, language: 'en', result: '', segments: [] }))
+          stops.push(stop)
+          return { stop, promise: new Promise<TranscribeResult>((r) => { resolve = r }) }
+        }),
+      }
+      const handlers: any = {}
+      const segmenter = {
+        processAudio: jest.fn(),
+        onSpeechStart: (cb: any) => { handlers.start = cb },
+        onSpeechContinue: (cb: any) => { handlers.continue = cb },
+        onSpeechEnd: (cb: any) => { handlers.end = cb },
+        onError: jest.fn(),
+        updateOptions: jest.fn(),
+        flush: jest.fn(async () => undefined),
+        reset: jest.fn(async () => undefined),
+      }
+      const onTranscribe = jest.fn()
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, vadContext: segmenter, audioStream: createStream() },
+        { realtimeProcessingPauseMs: 100, initRealtimeAfterMs: 100 },
+        { onTranscribe },
+      )
+      await t.start()
+      handlers.start(0.9, bytesOf(makeAudio([[300, true]])), { startSample: 0 })
+      handlers.continue(0.9, bytesOf(makeAudio([[300, true]])), { startSample: 0.3 * SR })
+      await settle()
+      // One draft runs, a newer one waits
+      expect(context.transcribeData).toHaveBeenCalledTimes(1)
+      expect((t as any).transcriptionQueue).toHaveLength(1)
+      // The segment turns out to end where the slice began: nothing of it is left
+      handlers.end(0.9, { endSample: 0, reason: 'max_duration' })
+      expect((t as any).transcriptionQueue).toHaveLength(0)
+      await settle()
+      expect(stops[0]).toHaveBeenCalled()
+      expect(context.transcribeData).toHaveBeenCalledTimes(1)
+      expect(transcribeEvents(onTranscribe)).toEqual([])
+      expect(t.getStatistics().isTranscribing).toBe(false)
+      await t.release()
+    })
+
+    it('is not transcribing once only a moot draft is left behind a final', async () => {
+      const stream = createStream()
+      let finishFinal: () => void = () => {}
+      let hang = false
+      const context = {
+        transcribeData: jest.fn(() => {
+          const result = { isAborted: false, language: 'en', result: 'text', segments: [] }
+          if (!hang) return { stop: jest.fn(), promise: Promise.resolve(result) }
+          hang = false
+          return { stop: jest.fn(), promise: new Promise<TranscribeResult>((resolve) => { finishFinal = () => resolve(result) }) }
+        }),
+      }
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, audioStream: stream },
+        { realtimeProcessingPauseMs: 100, initRealtimeAfterMs: 100 },
+      )
+      await t.start()
+      await feed(stream, makeAudio([[300, true]]))
+      // The final of the first slice hangs; a draft of the second waits behind it
+      hang = true
+      await t.nextSlice()
+      await feed(stream, makeAudio([[300, true]]))
+      expect((t as any).transcriptionQueue.map((item: any) => item.isFinal)).toEqual([false])
+      // stop() is held up before it clears the queue; the final finishes meanwhile
+      let finishStop: () => void = () => {}
+      jest.spyOn(stream, 'stop').mockImplementationOnce(() => new Promise<void>((resolve) => {
+        finishStop = resolve
+      }))
+      const stopped = t.stop()
+      await settle()
+      finishFinal()
+      await settle()
+      expect(t.getStatistics().isTranscribing).toBe(false)
+      finishStop()
+      await stopped
+      await t.release()
+    })
+
+    it('reports no draft that finishes after its slice was finalized', async () => {
+      const stream = createStream()
+      const onTranscribe = jest.fn()
+      let resolveDraft: (r: TranscribeResult) => void = () => {}
+      const context = {
+        transcribeData: jest.fn(() => {
+          if (context.transcribeData.mock.calls.length === 1) {
+            // A draft that the abort does not reach in time
+            return { stop: jest.fn(), promise: new Promise<TranscribeResult>((resolve) => { resolveDraft = resolve }) }
+          }
+          return { stop: jest.fn(), promise: Promise.resolve({ isAborted: false, language: 'en', result: 'final', segments: [] }) }
+        }),
+      }
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, audioStream: stream },
+        { realtimeProcessingPauseMs: 1e9 },
         { onTranscribe },
       )
       await t.start()
       await feed(stream, makeAudio([[500, true]]))
       await t.nextSlice()
+      resolveDraft({ isAborted: false, language: 'en', result: 'late draft', segments: [] })
       await settle()
-      expect(stops[0]).toHaveBeenCalled()
-      // The aborted draft reports nothing; the final does
       expect(transcribeEvents(onTranscribe).map((e) => [e.isFinal, e.data?.result])).toEqual([[true, 'final']])
+      await t.release()
+    })
+
+    it('does not hold the first draft of a slice to the pause after the previous slice\'s draft', async () => {
+      const stream = createStream()
+      const onBeginTranscribe = jest.fn().mockResolvedValue(true)
+      const t = new RealtimeTranscriber(
+        { whisperContext: createWhisper().context, audioStream: stream },
+        { realtimeProcessingPauseMs: 1000, initRealtimeAfterMs: 200 },
+        { onBeginTranscribe },
+      )
+      await t.start()
+      // Drafts at about 0.3 s and 1.3 s, then a second slice of 0.7 s from 1.5 s
+      await feed(stream, makeAudio([[1500, true]]))
+      await t.nextSlice()
+      await feed(stream, makeAudio([[700, true]]))
+      const drafts = onBeginTranscribe.mock.calls.map(([info]) => info).filter((info) => !info.isFinal)
+      const second = drafts.filter((info) => info.sliceIndex !== drafts[0]!.sliceIndex)
+      expect(drafts.length - second.length).toBe(2)
+      expect(second).toHaveLength(1)
+      expect(second[0]!.duration).toBeLessThan(200 + 100 + 32)
       await t.release()
     })
 
@@ -879,6 +1241,71 @@ describe('RealtimeTranscriber', () => {
       await t.release()
     })
 
+    it('transcribes nothing twice when nextSlice() came after what becomes a split point', async () => {
+      const stream = createStream()
+      const onTranscribe = jest.fn()
+      const { context } = wordWhisper()
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, audioStream: stream },
+        { vadOptions: { maxSpeechDurationS: 3 }, splitOverlapMs: 400, realtimeProcessingPauseMs: 1e9, initRealtimeAfterMs: 1e9 },
+        { onTranscribe },
+      )
+      await t.start()
+      const total = 4 * SR
+      const audio = positionAudio(total)
+      // The 3 s limit will split back to 1.52 s (the quietest frame of the
+      // window). The manual slice at 1.7 s has passed that point by less than
+      // the overlap.
+      await feed(stream, audio.slice(0, 1.7 * SR))
+      await t.nextSlice()
+      await feed(stream, audio.slice(1.7 * SR))
+      await t.stop()
+
+      // The split ends nothing new: the audio up to the manual slice is final
+      const finals = finalsOf(onTranscribe)
+      expect(finals.map((e) => e.endReason)).toEqual(['manual', 'end_of_stream'])
+      expect(finals[0]!.startSample).toBe(0)
+      expect(finals[0]!.endSample).toBeGreaterThan(1.52 * SR)
+      expect(finals[1]!.startSample).toBe(finals[0]!.endSample)
+      expect(finals[1]!.endSample).toBe(total)
+      const words = finals.map((e) => e.data!.result).join(' ').split(/\s+/).filter(Boolean)
+      expect(words).toEqual(Array.from({ length: total / 1600 }, (_, k) => `w${k}`))
+      await t.release()
+    })
+
+    it('keeps no draft of a slice that a split back ends before it began', async () => {
+      const stream = createStream()
+      const onTranscribe = jest.fn()
+      const { context, calls } = createWhisper()
+      const t = new RealtimeTranscriber(
+        { whisperContext: context, audioStream: stream },
+        { vadOptions: { maxSpeechDurationS: 3 }, splitOverlapMs: 400, realtimeProcessingPauseMs: 500, initRealtimeAfterMs: 200 },
+        { onTranscribe },
+      )
+      await t.start()
+      const audio = makeAudio([[4000, true]])
+      // As above, with drafts: the slice after the manual one is drafted, then
+      // dropped when the limit splits back to before it began
+      await feed(stream, audio.slice(0, 1.7 * SR))
+      await t.nextSlice()
+      await feed(stream, audio.slice(1.7 * SR))
+      const kept = t.getTranscriptionResults().map((r) => r.slice.index)
+      expect(t.getStatistics().isTranscribing).toBe(false)
+      await t.stop()
+
+      const events = transcribeEvents(onTranscribe)
+      const finals = events.filter((e) => e.isFinal)
+      const dropped = events.filter((e) => !e.isFinal).map((e) => e.sliceIndex)
+        .filter((index) => !finals.some((e) => e.sliceIndex === index))
+      // It was drafted while it was the current slice...
+      expect(dropped.length).toBeGreaterThan(0)
+      // ...but is in no result, and so in no prompt: the last final continues the first
+      dropped.forEach((index) => expect(kept).not.toContain(index))
+      expect(finals).toHaveLength(2)
+      expect(calls[calls.length - 1]!.options.prompt).toBe(finals[0]!.data!.result)
+      await t.release()
+    })
+
     it('gives the right-hand overlap even when one chunk spans the split', async () => {
       const stream = createStream()
       const onTranscribe = jest.fn()
@@ -906,6 +1333,19 @@ describe('RealtimeTranscriber', () => {
       expect(words).toEqual(Array.from({ length: total / 1600 }, (_, k) => `w${k}`))
       await t.release()
     })
+  })
+
+  it('forgets in-speech splits once the slice after them is final', async () => {
+    const stream = createStream()
+    const t = new RealtimeTranscriber(
+      { whisperContext: createWhisper().context, audioStream: stream },
+      { vadOptions: { maxSpeechDurationS: 1 }, realtimeProcessingPauseMs: 1e9, initRealtimeAfterMs: 1e9 },
+    )
+    await t.start()
+    await feed(stream, makeAudio([[8000, true]]))
+    expect((t as any).sliceManager.getCurrentSliceInfo().currentSliceIndex).toBeGreaterThanOrEqual(6)
+    expect((t as any).inSpeechCuts.size).toBeLessThanOrEqual(2)
+    await t.release()
   })
 
   describe('results and statistics', () => {

@@ -250,6 +250,28 @@ describe('StreamingVadSegmenter', () => {
       expect(events[1]).toMatchObject({ type: 'end', sample: 60 * HOP + HOP / 2 })
     })
 
+    it('keeps the rest of the speech after an in-speech split, however short', () => {
+      // A 750 ms minimum: the 592 ms after the dip split (frame 76) are not a
+      // new segment to hold to it, they are the same speech going on
+      const minSpeech = { ...dipOptions, minSpeechDurationMs: 750 }
+      const cut = 76 * HOP + HOP / 2
+      const split = [
+        { type: 'start', sample: 0, prob: 0.9 },
+        { type: 'end', sample: cut, prob: 0.9, reason: 'max_duration', inSpeech: true },
+        { type: 'start', sample: cut, prob: 0.9 },
+      ]
+      // The audio ends
+      expect(run(speech(95), minSpeech)).toEqual([
+        ...split,
+        { type: 'end', sample: 95 * HOP, prob: 0, reason: 'end_of_stream' },
+      ])
+      // A pause ends the speech
+      expect(run([...speech(95), ...quiet(20)], minSpeech)).toEqual([
+        ...split,
+        { type: 'end', sample: 95 * HOP, prob: 0.05, reason: 'pause' },
+      ])
+    })
+
     it('does not split again right after a split', () => {
       // Energy rising with time makes the earliest window frame the quietest
       const events = run(speech(400), dipOptions, { frameEnergy: (start) => start })
@@ -257,6 +279,18 @@ describe('StreamingVadSegmenter', () => {
       ends.forEach((end, i) => {
         if (i > 0) expect(end - ends[i - 1]!).toBeGreaterThanOrEqual(1.5 * 16000 - HOP)
       })
+    })
+
+    it('cuts seamlessly at a limit frame that is still speech by the hysteresis', () => {
+      // No dip window at a 1 s limit; frame 31 is below the threshold but not a pause
+      const probs = speech(60)
+      probs[31] = 0.42
+      const events = run(probs, options)
+      expect(events.slice(0, 3)).toEqual([
+        { type: 'start', sample: 0, prob: 0.9 },
+        { type: 'end', sample: 31 * HOP, prob: 0.42, reason: 'max_duration', inSpeech: true },
+        { type: 'start', sample: 31 * HOP, prob: 0.42 },
+      ])
     })
 
     it('cuts at the limit like offline without dip splits', () => {

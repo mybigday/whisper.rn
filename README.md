@@ -340,7 +340,7 @@ const transcriber = new RealtimeTranscriber(
 **Quality options (Whisper):**
 
 - **`minAvgLogprob`:** drops result segments whose average token log probability is below it, typically text hallucinated on noise. Pick it for your model and audio.
-- **`languageLock`:** with language auto-detection, the language is passed explicitly once it was detected confidently a few times, which also saves the detection pass. Occasional re-checks on long finals let a real language change unlock it (see `LanguageLockOptions`). `transcriber.lockedLanguage` reports it.
+- **`languageLock`:** for `transcribeOptions.language` unset or `'auto'`. The language is auto-detected, and passed explicitly once it was detected confidently a few times, which also saves the detection pass. Occasional re-checks on long finals let a real language change unlock it (see `LanguageLockOptions`). `transcriber.lockedLanguage` reports it.
 - **`splitOverlapMs`:** for example 400. Around a split inside speech, both slices keep that much extra audio, so a word cut by the split is whole on one side. Each word is kept on the side where it starts, by its token times: DTW times when the context was created with `dtwAheadsPreset`, else token timestamps. Words repeated at the boundary are dropped. Final results of those slices are assembled from their tokens. In host measurements (whisper base, 6 s slices without a VAD) it lowered English WER from 0.206 to 0.168 but raised Japanese and Chinese CER, so it suits languages written with spaces.
 
 **Dependencies:**

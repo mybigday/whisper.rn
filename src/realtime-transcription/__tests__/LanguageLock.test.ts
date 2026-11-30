@@ -20,7 +20,10 @@ describe('LanguageLock', () => {
     for (let i = 0; i < 6; i += 1) requested.push(lock.languageFor(true, 4000))
     expect(requested).toEqual(['en', 'en', undefined, 'en', 'en', undefined])
     // Short finals are not re-checked
-    expect(new LanguageLock({ lockAfter: 1, recheckEvery: 1 }).languageFor(true, 500)).toBeUndefined()
+    const short = new LanguageLock({ lockAfter: 1, recheckEvery: 1, recheckMinMs: 3000 })
+    short.observe('en', 0.9)
+    expect(short.languageFor(true, 500)).toBe('en')
+    expect(short.languageFor(true, 3000)).toBeUndefined()
 
     lock.observe('ja', 0.95)
     expect(lock.locked).toBe('en')

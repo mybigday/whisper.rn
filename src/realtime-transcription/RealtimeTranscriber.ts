@@ -123,10 +123,16 @@ export class RealtimeTranscriber {
   private segmentation: RealtimeSegmenterLike
 
   /** Bound on the length of a slice, in samples */
-  private readonly maxSliceSamples: number
+  private maxSliceSamples: number
 
   /** Samples pushed to the segmenter (estimates positions a segmenter does not report) */
   private pushedSamples = 0
+
+  /** Settles once the onBeginVad answers of the chunks received so far are in */
+  private vadFilterTurn: Promise<unknown> = Promise.resolve()
+
+  /** Counts the resets: an onBeginVad answer for a chunk of an earlier session is of no use */
+  private sessionId = 0
 
   private audioStream: AudioStreamInterface
 
@@ -467,13 +473,32 @@ export class RealtimeTranscriber {
   private async processAudioChunk(data: Uint8Array): Promise<void> {
     // Optional pre-VAD filter. Skipped audio is not part of the stream positions.
     if (this.callbacks.onBeginVad) {
+      const session = this.sessionId
       const duration = (data.length / 2) / (this.sampleRate / 1000) // ms
-      const shouldContinue = await this.callbacks.onBeginVad({
-        audioData: data,
-        sliceIndex: -1, // No slice index yet for raw chunks
-        duration,
-      })
-      if (!shouldContinue) return
+      const answer = Promise.resolve(
+        this.callbacks.onBeginVad({
+          audioData: data,
+          sliceIndex: -1, // No slice index yet for raw chunks
+          duration,
+        }),
+      )
+      // Its rejection is reported through `turn`, which may only look at it later
+      answer.catch(() => undefined)
+      // The callbacks may overlap; their chunks go on in the order received
+      const turn = this.vadFilterTurn.then(() => answer)
+      this.vadFilterTurn = turn.catch(() => undefined)
+      // Stopped meanwhile: the segmentation was flushed, maybe released, or
+      // another session began
+      const stale = () => !this.isActive || this.isStopping || session !== this.sessionId
+      let shouldContinue: boolean
+      try {
+        shouldContinue = await turn
+      } catch (error) {
+        // Not an error of the session that is running by now
+        if (stale()) return
+        throw error
+      }
+      if (stale() || !shouldContinue) return
     }
 
     this.pushedSamples += data.length / 2
@@ -550,7 +575,12 @@ export class RealtimeTranscriber {
     // overlapSamples before it.
     const cut = info.endSample - this.sliceStartSample
     let keepUntil: number | undefined
-    if (info.inSpeech && this.overlapSamples > 0) {
+    if (cut <= 0) {
+      // The slice began past this end (nextSlice() after what became the split
+      // point): nothing of it belongs to the segment, to keep or to overlap.
+      // Its audio comes again with the next segment.
+      this.sliceManager.truncateCurrentSlice(0)
+    } else if (info.inSpeech && this.overlapSamples > 0) {
       let audio = this.currentSliceAudio()
       // Audio past the cut the slice has not received yet (one chunk spanning the cut)
       const have = audio.length / 2 - cut
@@ -563,8 +593,11 @@ export class RealtimeTranscriber {
       }
       const available = audio.length / 2
       const end = Math.min(available, cut + this.overlapSamples)
-      this.sliceManager.truncateCurrentSlice(Math.max(0, end) * 2)
-      if (end > cut) keepUntil = info.endSample
+      this.sliceManager.truncateCurrentSlice(end * 2)
+      // Also without audio past the cut (a segmenter that gives no `after`):
+      // the final is then decoded with word times, for the next slice to tell
+      // which words of its overlap it repeats
+      keepUntil = info.endSample
       const from = Math.max(0, cut - this.overlapSamples)
       if (cut > from) {
         this.overlapCarry = { cut: info.endSample, data: audio.slice(from * 2, cut * 2) }
@@ -701,6 +734,8 @@ export class RealtimeTranscriber {
       }
       this.isProcessingTranscriptionQueue = false
       this.processingPromise = null
+      // Also when the last item was skipped before it started
+      this.isTranscribing = false
     })()
 
     return this.processingPromise
@@ -834,11 +869,20 @@ export class RealtimeTranscriber {
     result.result = kept.map((segment) => segment.text).join('')
   }
 
+  /** A draft is moot once its slice is finalized (it is no longer the current one) or the session stops */
+  private isMootDraft(item: TranscriptionItem): boolean {
+    if (item.isFinal) return false
+    return (
+      this.isStopping ||
+      item.sliceIndex !== this.sliceManager.getCurrentSliceInfo().currentSliceIndex
+    )
+  }
+
   /**
    * Process a single transcription
    */
   private async processTranscription(item: TranscriptionItem): Promise<void> {
-    if (!this.isActive || (this.isStopping && !item.isFinal)) {
+    if (!this.isActive || this.isMootDraft(item)) {
       return
     }
 
@@ -861,8 +905,9 @@ export class RealtimeTranscriber {
           isFinal: !!item.isFinal,
         })
 
-        // Stopped while the callback was pending
-        if (!this.isActive) return
+        // Stopped, or the draft's slice was finalized, while the callback was
+        // pending: no request was running for abortRunningDraft() to stop
+        if (!this.isActive || this.isMootDraft(item)) return
 
         if (!shouldContinue) {
           this.log(`Transcription filtered by onBeginTranscribe for slice ${item.sliceIndex}`)
@@ -891,8 +936,9 @@ export class RealtimeTranscriber {
         this.running = null
       }
 
-      // Check if stopped during transcription
-      if (!this.isActive) return
+      // Stopped during the transcription, or a draft that finished before the
+      // abort for its slice's final (or its dropped slice) reached it
+      if (!this.isActive || this.isMootDraft(item)) return
 
       if (result.isAborted) {
         // A draft aborted for a final (or a stop): nothing to report
@@ -969,6 +1015,12 @@ export class RealtimeTranscriber {
     } catch (error) {
       this.handleError(`Transcription error: ${error}`)
     } finally {
+      if (item.isFinal) {
+        // Finals come in slice order: no later pass asks about a split before this slice
+        this.inSpeechCuts.forEach((index) => {
+          if (index < item.sliceIndex) this.inSpeechCuts.delete(index)
+        })
+      }
       if (this.transcriptionQueue.length === 0) {
         this.isTranscribing = false
       }
@@ -1016,6 +1068,7 @@ export class RealtimeTranscriber {
     const next = { ...options }
     if ('maxSpeechDurationS' in next) {
       next.maxSpeechDurationS = this.boundedMaxSpeech(next.maxSpeechDurationS)
+      this.maxSliceSamples = next.maxSpeechDurationS * this.sampleRate
     }
     this.segmentation.updateOptions(next)
   }
@@ -1072,7 +1125,7 @@ export class RealtimeTranscriber {
   /**
    * Finalize the current slice and queue its final transcription
    *
-   * @param keepUntil Stream sample of an in-speech cut the slice extends past (overlap)
+   * @param keepUntil Stream sample of an in-speech cut the slice ends at or extends past (overlap)
    */
   private finishSlice(
     endReason: RealtimeSliceEndReason | undefined,
@@ -1083,8 +1136,22 @@ export class RealtimeTranscriber {
       return
     }
 
+    const { currentSliceIndex } = this.sliceManager.getCurrentSliceInfo()
     const result = this.sliceManager.forceNextSlice()
-    if (!result.slice) return
+    // The next slice's first draft is not throttled against this one's
+    this.lastDraftEndSample = -Infinity
+    if (!result.slice) {
+      // No audio, or none left (its segment ended before the slice began): it
+      // gets no final, so what was drafted of it does not stay either, and the
+      // slice before it did not end at this split
+      this.transcriptionQueue = this.transcriptionQueue.filter(
+        (queued) => queued.isFinal || queued.sliceIndex !== currentSliceIndex,
+      )
+      if (this.running?.item.sliceIndex === currentSliceIndex) this.abortRunningDraft()
+      this.transcriptionResults.delete(currentSliceIndex)
+      this.inSpeechCuts.delete(currentSliceIndex)
+      return
+    }
 
     // Emit start event to indicate slice processing has started
     this.callbacks.onTranscribe?.({
@@ -1102,8 +1169,9 @@ export class RealtimeTranscriber {
     const sliceEnd = startSample + slice.data.length / 2
     this.log(`Slice ${slice.index} ready (${slice.data.length} bytes, ${endReason ?? 'ended'})`)
 
-    // Positions move past it; with overlap, only up to the cut
-    this.committedUntil = keepUntil ?? sliceEnd
+    // Positions move past it; with overlap, only up to the cut. Never back:
+    // audio before committedUntil is in a final already.
+    this.committedUntil = Math.max(this.committedUntil, keepUntil ?? sliceEnd)
     this.sliceStartSample = this.committedUntil
     const keepFrom = this.sliceKeepFrom
     this.sliceKeepFrom = undefined
@@ -1139,6 +1207,10 @@ export class RealtimeTranscriber {
     // Reset stats snapshot for clean start
     this.lastStatsSnapshot = null
 
+    this.sessionId += 1
+    // Chunks of this session do not wait for answers still pending from the last
+    this.vadFilterTurn = Promise.resolve()
+    this.pushedSamples = 0
     this.sliceStartSample = 0
     this.committedUntil = 0
     this.lastDraftEndSample = -Infinity

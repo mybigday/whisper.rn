@@ -322,10 +322,12 @@ export class StreamVad implements RealtimeSegmenterLike {
       this.emitUntil(this.segmenter.speechCertainUntil)
     }
     this.audio.dropBefore(
-      // A split can go back into the open segment's audio already handed out
-      this.segmenter.maySplitBack
-        ? this.segmenter.retainFrom
-        : Math.max(this.emittedUpTo, this.segmenter.retainFrom),
+      // Audio handed out is done with only for the open segment, and unless a
+      // split can go back into it. With no segment open it may be the padding
+      // of the next one: what a segment that split back was given past its end.
+      this.speechOpen && !this.segmenter.maySplitBack
+        ? Math.max(this.emittedUpTo, this.segmenter.retainFrom)
+        : this.segmenter.retainFrom,
     )
   }
 

@@ -260,9 +260,10 @@ export interface RealtimeOptions {
    */
   minAvgLogprob?: number
   /**
-   * Whisper with language auto-detection: keep the detected language once it
-   * was detected confidently a few times, and pass it explicitly from then on
-   * (see `LanguageLockOptions`). Default: off.
+   * Whisper, with `transcribeOptions.language` unset or 'auto': the language
+   * is auto-detected (the lock asks for it, an unset language alone means
+   * 'en'), kept once it was detected confidently a few times, and passed
+   * explicitly from then on (see `LanguageLockOptions`). Default: off.
    */
   languageLock?: boolean | LanguageLockOptions
   /**

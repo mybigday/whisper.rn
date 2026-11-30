@@ -313,6 +313,50 @@ describe('StreamVad', () => {
     )
   })
 
+  it('keeps the padding of a segment that starts in audio handed to the previous one', async () => {
+    // A padding longer than the pause that ends a segment. The 3 s limit (frame
+    // 81) splits back to the pause at 73-76; the speech after it (77-80) is too
+    // short to be a segment, and the next one starts at frame 86: its padding
+    // reaches into audio that was handed out up to the limit for the first.
+    const vadOptions = {
+      threshold: 0.5,
+      minSpeechDurationMs: 250,
+      minSilenceDurationMs: 100,
+      speechPadMs: 200,
+      maxSpeechDurationS: 3,
+    }
+    const hops = (n: number) => n * 32
+    const audio = makeAudio([
+      [hops(73), true],
+      [hops(4), false],
+      [hops(4), true],
+      [hops(5), false],
+      [hops(20), true],
+      [hops(16), false],
+    ])
+    const probs: number[] = []
+    for (let i = 0; i < audio.length; i += HOP) {
+      const hop = audio.subarray(i, i + HOP)
+      probs.push(hop.reduce((sum, v) => sum + Math.abs(v), 0) / HOP > 1000 ? 0.9 : 0.05)
+    }
+    const segmenter = new StreamingVadSegmenter(vadOptions, HOP, SR)
+    const bounds = [...segmenter.push(probs), ...segmenter.flush(audio.length)]
+    expect(bounds.map((b) => b.type)).toEqual(['start', 'end', 'start', 'end'])
+    expect(bounds[1]).toMatchObject({ reason: 'max_duration' })
+    // The second segment starts before the limit, where the first one's audio went up to
+    expect(bounds[2]!.sample).toBeLessThan(81 * HOP)
+
+    const { context } = createFakeContext()
+    const vad = new StreamVad(context, { vadOptions })
+    const events = record(vad)
+    feed(vad, audio, 10)
+    await vad.flush()
+    expect(collectSegments(events)).toEqual([
+      audio.slice(bounds[0]!.sample, bounds[1]!.sample),
+      audio.slice(bounds[2]!.sample, bounds[3]!.sample),
+    ])
+  })
+
   it('goes back to an earlier pause at a max-duration split and sends that audio again', async () => {
     const { context } = createFakeContext()
     const vad = new StreamVad(context, {

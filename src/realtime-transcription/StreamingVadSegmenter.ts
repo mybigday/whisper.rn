@@ -355,7 +355,8 @@ export class StreamingVadSegmenter implements ProbabilitySegmenter {
         this.maybeConfirm(this.tempEnd, events)
         return
       }
-      if (this.tempEnd - this.start > this.minSpeechSamples) {
+      // Confirmed before reaching the minimum: the rest of a segment split inside speech
+      if (this.confirmed || this.tempEnd - this.start > this.minSpeechSamples) {
         this.confirm(events)
         this.pendingEnd = { pauseStart: this.tempEnd, prob, reason: 'pause' }
         this.untrigger()
@@ -402,15 +403,20 @@ export class StreamingVadSegmenter implements ProbabilitySegmenter {
     }
 
     // No dip window (a short limit) but speech goes on: cut here, seamlessly. The
-    // offline rule below would start the next segment a frame later, dropping
-    // that frame when there is no padding to share.
+    // offline rule below would start the next segment at the next frame over
+    // the threshold, dropping the frames up to it when there is no padding to
+    // share. No pause is in progress here, so by the hysteresis the speech goes
+    // on unless this frame starts one.
     const dip = this.splitAtDip ? this.findDip(s) : -1
-    const cut = dip < 0 && this.splitAtDip && prob >= this.threshold ? s : dip
+    const cut = dip < 0 && this.splitAtDip && prob >= this.negThreshold ? s : dip
     if (cut >= 0) {
       // Mid-speech: no pause to pad into, the two segments meet at the cut
       events.push({ type: 'end', sample: cut, prob, reason: 'max_duration', inSpeech: true })
       this.prevEnd = cut
       this.restartAt(cut)
+      // The same speech going on, not a new segment that has yet to reach
+      // minSpeechDurationMs: it is kept however soon it ends
+      this.confirm(events)
       return false
     }
 
