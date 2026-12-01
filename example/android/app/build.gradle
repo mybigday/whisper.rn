@@ -10,7 +10,7 @@ apply plugin: "com.facebook.react"
 // libraries (rnwhisperBuildFromSource=false) nothing has to be built.
 def repoRootDir = new File(rootProject.projectDir, "../..").canonicalFile
 def rnwhisperBuildFromSource = project.findProperty("rnwhisperBuildFromSource")?.toString()?.toBoolean() ?: false
-def hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT") ?: "${System.getProperty('user.home')}/.hexagon-sdk/6.4.0.2"
+def hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT") ?: "${System.getProperty('user.home')}/.hexagon-sdk/6.7.0.0"
 
 if (rnwhisperBuildFromSource && file(hexagonSdkRoot).exists()) {
     def htpScript = new File(repoRootDir, "scripts/build-hexagon-htp.sh")
@@ -25,6 +25,7 @@ if (rnwhisperBuildFromSource && file(hexagonSdkRoot).exists()) {
         new File(repoRootDir, "bin/arm64-v8a/libggml-htp-v75.so"),
         new File(repoRootDir, "bin/arm64-v8a/libggml-htp-v79.so"),
         new File(repoRootDir, "bin/arm64-v8a/libggml-htp-v81.so"),
+        new File(repoRootDir, "bin/arm64-v8a/libggml-htp-v85.so"),
         new File(htpSourceDir, "v73/htp_iface.h"),
         new File(htpSourceDir, "v73/htp_iface_stub.c"),
     )

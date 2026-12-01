@@ -30,7 +30,8 @@ public class RNWhisper {
     "libggml-htp-v73.so",
     "libggml-htp-v75.so",
     "libggml-htp-v79.so",
-    "libggml-htp-v81.so"
+    "libggml-htp-v81.so",
+    "libggml-htp-v85.so"
   };
   // Same heuristics as llama.rn: SoCs whose HTP is known to work with ggml-hexagon,
   // plus a generic Snapdragon 8-series match when the device also reports Qualcomm.

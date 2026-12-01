@@ -33,7 +33,7 @@ def isRNWhisperBuildFromSource = (project.findProperty("rnwhisperBuildFromSource
 // assets below, because the DSP loader reads them from the filesystem at
 // runtime (see RNWhisper.java).
 def htpLibSourceDir = new File(repoRootDir, "bin/arm64-v8a")
-def hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT") ?: "${System.getProperty('user.home')}/.hexagon-sdk/6.4.0.2"
+def hexagonSdkRoot = System.getenv("HEXAGON_SDK_ROOT") ?: "${System.getProperty('user.home')}/.hexagon-sdk/6.7.0.0"
 def hexagonPresent = file(hexagonSdkRoot).exists()
 
 def appProject = rootProject.allprojects.find { it.plugins.hasPlugin('com.android.application') }
