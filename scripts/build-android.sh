@@ -20,7 +20,7 @@ ANDROID_PLATFORM=android-23
 CMAKE_BUILD_TYPE=Release
 ABIS=(${RNWHISPER_ANDROID_ABIS:-arm64-v8a armeabi-v7a x86_64 x86})
 
-HEXAGON_SDK_VERSION="6.4.0.2"
+HEXAGON_SDK_VERSION="6.7.0.0"
 HEXAGON_INSTALL_DIR="${HEXAGON_INSTALL_DIR:-$HOME/.hexagon-sdk}"
 
 # Auto-detect the Android SDK/NDK location if not set
