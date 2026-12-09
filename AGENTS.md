@@ -7,7 +7,7 @@ whisper.rn is a React Native binding for [whisper.cpp](https://github.com/ggerga
 **Key Features:**
 - Native speech-to-text transcription via whisper.cpp
 - NVIDIA Parakeet TDT transcription with multilingual model support
-- Voice Activity Detection (VAD) using Silero VAD model
+- Voice Activity Detection (VAD) on [vad.cpp](https://github.com/mybigday/vad.cpp) (Silero / FireRedVAD), offline and stateful streaming
 - Realtime transcription with auto-slicing and memory management
 - Core ML support for iOS (encoder acceleration)
 - Metal/GPU acceleration support
@@ -110,7 +110,7 @@ The library uses a context-based model:
   - Methods: `transcribe()`, `transcribeData()`, `release()`
   - Supports WAV file paths, base64 WAV, raw PCM16 ArrayBuffer data, and asset URIs
 
-- **WhisperVadContext**: VAD context, initialized with Silero VAD model
+- **WhisperVadContext**: VAD context (vad.cpp), initialized with a speech model (whisper.cpp `ggml-silero-*.bin` or vad.cpp GGUF)
   - Methods: `detectSpeech()`, `detectSpeechData()`, `release()`
   - Used for voice activity detection in audio segments
 
@@ -130,9 +130,7 @@ JSI bindings are lazily installed on first use:
 
 The modern `RealtimeTranscriber` (in `src/realtime-transcription/`) provides:
 
-1. **SliceManager**: Manages audio slicing with circular buffer strategy
-   - Auto-slices at configurable duration (default: 30s)
-   - Keeps limited slices in memory (default: 3)
+1. **SliceManager**: one growing slice per speech segment, only the newest `maxSlicesInMemory` (default 3) keep audio. There is no fixed slice length any more (`audioSliceSec` is gone): the segmenter's `maxSpeechDurationS` bounds slices and must stay finite
    - Provides memory usage stats
 
 2. **VAD Integration**:

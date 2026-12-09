@@ -137,6 +137,7 @@ JSI bindings are lazily installed on first use:
 The modern `RealtimeTranscriber` (in `src/realtime-transcription/`) provides:
 
 1. **SliceManager**: one growing slice per speech segment, only the newest `maxSlicesInMemory` (default 3) keep audio. There is no fixed slice length any more (`audioSliceSec` is gone): the segmenter's `maxSpeechDurationS` bounds slices and must stay finite
+   - Provides memory usage stats
 
 2. **Segmentation** (inside the transcriber):
    - One native VAD stream per session: each chunk is pushed once, one probability per hop (32 ms for Silero); without a VAD, `ContinuousSpeechSource` (always speech) so only the max duration cuts
